@@ -66,12 +66,24 @@
 //! coefficients until the last scan: 16 bits for each coefficient the
 //! chosen scale uses — per block 1 at 1/8, 4 at 1/4, 16 at 1/2, 64 at
 //! full size (chroma finer than 4:2:0 keeps fewer) — plus, in a
-//! progressive frame at 1/4 and 1/2, eight bytes per block that record
-//! which of the unused coefficients are non-zero (a refinement scan
-//! cannot be parsed without that, §G.1.2.3). [`Options::with_ac_refinement`]
+//! progressive frame above 1/8, eight bytes per block of flags that
+//! say which of the block's 63 AC coefficients are non-zero: a
+//! refinement scan cannot be parsed without knowing that of every
+//! coefficient, kept or not (§G.1.2.3), and the flags let it and the
+//! reconstruction skip the zeros. [`Options::with_ac_refinement`]
 //! trades those eight bytes and the refinement scans for accuracy.
-//! The decoder itself ([`Decoder`]) is a fixed
-//! 9 kB (tables and the read buffer).
+//! The decoder itself ([`Decoder`]) is a fixed 8.4 kB (tables and the
+//! read buffer).
+//!
+//! # Arithmetic
+//!
+//! Integers only. The inverse transforms cost 11 multiplications per
+//! 8-point pass and 3 per 4-point pass; the 2-point and 1-point forms
+//! have none, so 1/4 and 1/8 decode with no multiplication beyond one
+//! per non-zero coefficient kept (dequantisation). On a RISC-V target
+//! without the `M` extension every one of those products is formed
+//! from shifts and additions instead of a call to the multiplication
+//! routine of the compiler's support library.
 //!
 //! # Errors and damaged files
 //!
@@ -87,7 +99,7 @@ mod idct;
 mod input;
 
 use huff::HuffTable;
-use idct::{flat_sample, idct_into, mask_bit};
+use idct::{dequantise, flat_sample, idct_into, mask_bit};
 use input::Input;
 
 #[cfg(not(target_os = "none"))]
@@ -342,10 +354,11 @@ impl Options {
 
     /// `false` skips the AC refinement scans of a progressive file
     /// (and the AC scans that carry no coefficient the scale uses):
-    /// the eight bytes per block of bookkeeping they need at 1/4 and
-    /// 1/2 are not allocated and their data is passed over unparsed.
-    /// AC coefficients then keep the precision of their first scan —
-    /// a coarser picture. Default `true`.
+    /// the eight bytes per block of flags they need are not allocated
+    /// and their data is passed over unparsed. AC coefficients then
+    /// keep the precision of their first scan, each put in the middle
+    /// of the interval its missing low bits leave open — a coarser
+    /// picture, several times faster at 1/4 and 1/2. Default `true`.
     pub const fn with_ac_refinement(mut self, on: bool) -> Self {
         self.ac_refinement = on;
         self
@@ -482,7 +495,8 @@ struct CompPlan {
     solo_h: u32,
     /// Bytes of one block's record in the coefficient store.
     record: usize,
-    /// The record ends with eight bytes of non-zero flags.
+    /// The record ends with eight bytes of flags: bit `k` set when AC
+    /// coefficient `k` of the block is non-zero, kept or not.
     flags: bool,
     /// Offset of the component's records in the work buffer.
     store: usize,
@@ -494,6 +508,8 @@ struct CompPlan {
     slot: [u8; 64],
     /// Last zig-zag index that is kept.
     kmax: u8,
+    /// Bit `k` set: AC coefficient `k` is kept.
+    keep: u64,
 }
 
 /// Where everything is, for a header and options.
@@ -548,6 +564,7 @@ impl Plan {
             band_len: 0,
             slot: [DROPPED; 64],
             kmax: 0,
+            keep: 0,
         };
         let mut comps = [blank; 3];
         let mut group = 1;
@@ -581,6 +598,9 @@ impl Plan {
                 if u < c.nh && w < c.nv {
                     *slot = (w * c.nh + u) as u8;
                     c.kmax = k as u8;
+                    if k > 0 {
+                        c.keep |= 1 << k;
+                    }
                 }
             }
         }
@@ -590,7 +610,7 @@ impl Plan {
         if hd.buffered {
             for c in comps.iter_mut().take(ncomp) {
                 let kept = (c.nh * c.nv) as usize;
-                c.flags = progressive && o.ac_refinement && !o.dc_only && kept > 1 && kept < 64;
+                c.flags = progressive && o.ac_refinement && !o.dc_only && kept > 1;
                 c.record = 2 * kept + if c.flags { 8 } else { 0 };
                 c.store = usize::try_from(total).ok()?;
                 total += c.bw as u64 * c.bh as u64 * c.record as u64;
@@ -697,7 +717,7 @@ enum State {
 /// A streaming decoder over a [`ByteSource`].
 ///
 /// Holds the read buffer ([`READ_BUFFER_LEN`] bytes), the quantisation
-/// tables and the Huffman tables — about 9 kB, fixed. On a small stack
+/// tables and the Huffman tables — 8.4 kB, fixed. On a small stack
 /// keep it in a `static` or another long-lived place.
 pub struct Decoder<S: ByteSource> {
     inp: Input<S>,
@@ -1157,9 +1177,26 @@ impl<S: ByteSource> Decoder<S> {
         let interval = self.restart_interval as u32;
         let mut until_restart = interval;
         self.inp.begin_entropy();
+        // Per component: bytes from one block to the next along a row,
+        // from one MCU to the next, and from one row of blocks to the
+        // next — so the block loop adds instead of multiplying.
+        let mut block_step = [0usize; 3];
+        let mut mcu_step = [0usize; 3];
+        let mut row_step = [0usize; 3];
+        for ci in 0..plan.ncomp {
+            let c = &plan.comps[ci];
+            block_step[ci] = c.nh as usize;
+            mcu_step[ci] = (c.h * c.nh) as usize;
+            row_step[ci] = c.nv as usize * c.stride;
+        }
+        let (mut slice, mut band) = (0, 0);
         for my in 0..plan.mcuy {
-            let slice = my % plan.group;
-            for mx in 0..plan.mcux {
+            // Where this MCU row starts in each band buffer.
+            let mut at = [0usize; 3];
+            for ci in 0..plan.ncomp {
+                at[ci] = (slice * plan.comps[ci].v) as usize * row_step[ci];
+            }
+            for _ in 0..plan.mcux {
                 if interval != 0 {
                     if until_restart == 0 {
                         self.inp.restart();
@@ -1174,10 +1211,12 @@ impl<S: ByteSource> Decoder<S> {
                     let ac = &self.huff[4 + scan.ta[ci] as usize];
                     let q = &self.quant[self.frame[ci].tq as usize];
                     let (nh, nv) = (c.nh as usize, c.nv as usize);
-                    for by in 0..c.v {
-                        let row = ((slice * c.v + by) * c.nv) as usize * c.stride;
-                        for bx in 0..c.h {
-                            let at = row + ((mx * c.h + bx) * c.nh) as usize;
+                    let flat_only = nh == 1 && nv == 1;
+                    let out = &mut *bufs[ci];
+                    let mut row = at[ci];
+                    for _ in 0..c.v {
+                        let mut to = row;
+                        for _ in 0..c.h {
                             let mask = sequential_block(
                                 &mut self.inp,
                                 dc,
@@ -1187,29 +1226,35 @@ impl<S: ByteSource> Decoder<S> {
                                 &mut pred[ci],
                                 &mut blk,
                             );
-                            if mask == 0 && nh == 1 && nv == 1 {
-                                bufs[ci][at] = flat_sample(blk[0]);
-                                continue;
-                            }
-                            idct_into(&blk, nh, nv, mask, &mut bufs[ci][at..], c.stride);
-                            if mask != 0 {
-                                for v in 0..nv {
-                                    blk[v * 8..v * 8 + nh].fill(0);
+                            if flat_only {
+                                out[to] = flat_sample(blk[0]);
+                            } else {
+                                idct_into(&blk, nh, nv, mask, &mut out[to..], c.stride);
+                                if mask != 0 {
+                                    for v in 0..nv {
+                                        blk[v * 8..v * 8 + nh].fill(0);
+                                    }
                                 }
                             }
+                            to += block_step[ci];
                         }
+                        row += row_step[ci];
                     }
+                    at[ci] += mcu_step[ci];
                 }
             }
             if let Some(e) = self.inp.take_source_error() {
                 return Err(Error::Source(e));
             }
             let cut = self.inp.overrun();
-            if slice + 1 == plan.group || my + 1 == plan.mcuy || cut {
-                let flow = emit(plan, &mut bufs, my / plan.group, slice + 1, false, sink);
+            slice += 1;
+            if slice == plan.group || my + 1 == plan.mcuy || cut {
+                let flow = emit(plan, &mut bufs, band, slice, false, sink);
                 if flow == Flow::Stop {
                     return Ok(Outcome::Stopped);
                 }
+                band += 1;
+                slice = 0;
             }
             if cut {
                 return Err(Error::Truncated);
@@ -1350,8 +1395,20 @@ impl<S: ByteSource> Decoder<S> {
             (plan.mcux, plan.mcuy)
         };
         self.inp.begin_entropy();
-        for my in 0..rows {
-            for mx in 0..cols {
+        // Per scan component: blocks per MCU, the store offset of the
+        // current row of MCUs, and the byte steps between records.
+        let mut shape = [(1u32, 1u32); 3];
+        let mut row_at = [0usize; 3];
+        let mut row_step = [0usize; 3];
+        for i in 0..scan.ns {
+            let c = &plan.comps[scan.comp[i] as usize];
+            shape[i] = if solo { (1, 1) } else { (c.h, c.v) };
+            row_at[i] = c.store;
+            row_step[i] = c.bw as usize * c.record;
+        }
+        for _ in 0..rows {
+            let mut at = row_at;
+            for _ in 0..cols {
                 if interval != 0 {
                     if until_restart == 0 {
                         self.inp.restart();
@@ -1366,12 +1423,12 @@ impl<S: ByteSource> Decoder<S> {
                     let c = &plan.comps[ci];
                     let dc = &self.huff[scan.td[i] as usize];
                     let ac = &self.huff[4 + scan.ta[i] as usize];
-                    let (bh, bv) = if solo { (1, 1) } else { (c.h, c.v) };
-                    for by in 0..bv {
-                        let row = (my * bv + by) as usize * c.bw as usize;
-                        for bx in 0..bh {
-                            let block = row + (mx * bh + bx) as usize;
-                            let rec = &mut store[c.store + block * c.record..][..c.record];
+                    let (bh, bv) = shape[i];
+                    let mut row = at[i];
+                    for _ in 0..bv {
+                        let mut off = row;
+                        for _ in 0..bh {
+                            let rec = &mut store[off..off + c.record];
                             let inp = &mut self.inp;
                             match pass {
                                 Pass::Sequential => {
@@ -1405,9 +1462,15 @@ impl<S: ByteSource> Decoder<S> {
                                     rec,
                                 ),
                             }
+                            off += c.record;
                         }
+                        row += row_step[i];
                     }
+                    at[i] += bh as usize * c.record;
                 }
+            }
+            for i in 0..scan.ns {
+                row_at[i] += shape[i].1 as usize * row_step[i];
             }
             if self.inp.overrun() {
                 if self.inp.ended() {
@@ -1437,52 +1500,86 @@ impl<S: ByteSource> Decoder<S> {
         let (cbb, crb) = rest.split_at_mut(plan.comps[1].band_len);
         let mut bufs: [&mut [u8]; 3] = [yb, cbb, crb];
         let mut blk = [0i32; 64];
+        // Store offset of each component's next row of blocks.
+        let mut store_at = [0usize; 3];
+        for ci in 0..plan.ncomp {
+            store_at[ci] = plan.comps[ci].store;
+        }
+        let (mut slice, mut band) = (0, 0);
         for my in 0..plan.mcuy {
-            let slice = my % plan.group;
             for ci in 0..plan.ncomp {
                 let c = &plan.comps[ci];
                 let q = &self.quant[self.frame[ci].tq as usize];
                 let (nh, nv) = (c.nh as usize, c.nv as usize);
                 let flat_only = nh * nv == 1;
-                for by in 0..c.v {
-                    let row = ((slice * c.v + by) * c.nv) as usize * c.stride;
-                    let first = (my * c.v + by) as usize * c.bw as usize;
-                    let recs = &store[c.store + first * c.record..][..c.bw as usize * c.record];
-                    for (bx, rec) in recs.chunks_exact(c.record).enumerate() {
-                        let at = row + bx * nh;
-                        let dc = (load(rec, 0) as i32).wrapping_mul(q[0] as i32);
+                let row_bytes = c.bw as usize * c.record;
+                let out = &mut *bufs[ci];
+                let mut row = (slice * c.v) as usize * nv * c.stride;
+                for _ in 0..c.v {
+                    let recs = &store[store_at[ci]..store_at[ci] + row_bytes];
+                    store_at[ci] += row_bytes;
+                    let mut to = row;
+                    for rec in recs.chunks_exact(c.record) {
+                        let dc = dequantise(load(rec, 0) as i32, q[0]);
                         if flat_only {
-                            bufs[ci][at] = flat_sample(dc);
+                            out[to] = flat_sample(dc);
+                            to += 1;
                             continue;
                         }
                         blk[0] = dc;
                         let mut mask = 0;
-                        for k in 1..=c.kmax as usize {
-                            let slot = c.slot[k];
-                            if slot == DROPPED {
-                                continue;
+                        if c.flags {
+                            // The flags say which coefficients to fetch.
+                            let mut left = load_flags(c, rec) & c.keep;
+                            let mut k = 0usize;
+                            while left != 0 {
+                                if left & 0xFF == 0 {
+                                    left >>= 8;
+                                    k += 8;
+                                    continue;
+                                }
+                                if left & 1 != 0 {
+                                    let v = load(rec, c.slot[k] as usize);
+                                    let pos = ZIGZAG[k] as usize;
+                                    blk[pos] = dequantise(v as i32, q[k]);
+                                    mask |= mask_bit(pos);
+                                }
+                                left >>= 1;
+                                k += 1;
                             }
-                            let v = load(rec, slot as usize);
-                            if v != 0 {
-                                let pos = ZIGZAG[k] as usize;
-                                blk[pos] = (v as i32).wrapping_mul(q[k] as i32);
-                                mask |= mask_bit(pos);
+                        } else {
+                            for k in 1..=c.kmax as usize {
+                                let slot = c.slot[k];
+                                if slot == DROPPED {
+                                    continue;
+                                }
+                                let v = load(rec, slot as usize);
+                                if v != 0 {
+                                    let pos = ZIGZAG[k] as usize;
+                                    blk[pos] = dequantise(v as i32, q[k]);
+                                    mask |= mask_bit(pos);
+                                }
                             }
                         }
-                        idct_into(&blk, nh, nv, mask, &mut bufs[ci][at..], c.stride);
+                        idct_into(&blk, nh, nv, mask, &mut out[to..], c.stride);
                         if mask != 0 {
                             for v in 0..nv {
                                 blk[v * 8..v * 8 + nh].fill(0);
                             }
                         }
+                        to += nh;
                     }
+                    row += nv * c.stride;
                 }
             }
-            if slice + 1 == plan.group || my + 1 == plan.mcuy {
-                let flow = emit(plan, &mut bufs, my / plan.group, slice + 1, preview, sink);
+            slice += 1;
+            if slice == plan.group || my + 1 == plan.mcuy {
+                let flow = emit(plan, &mut bufs, band, slice, preview, sink);
                 if flow == Flow::Stop {
                     return Flow::Stop;
                 }
+                band += 1;
+                slice = 0;
             }
         }
         Flow::Continue
@@ -1518,7 +1615,7 @@ fn sequential_block<S: ByteSource>(
     if size != 0 {
         *pred = pred.wrapping_add(inp.receive_extend(size));
     }
-    blk[0] = pred.wrapping_mul(q[0] as i32);
+    blk[0] = dequantise(*pred, q[0]);
     let mut mask = 0;
     let mut k = 1usize;
     let kmax = c.kmax as usize;
@@ -1539,7 +1636,7 @@ fn sequential_block<S: ByteSource>(
         }
         if c.slot[k] != DROPPED {
             let pos = ZIGZAG[k] as usize;
-            blk[pos] = inp.receive_extend(size).wrapping_mul(q[k] as i32);
+            blk[pos] = dequantise(inp.receive_extend(size), q[k]);
             mask |= mask_bit(pos);
         } else {
             inp.skip_bits(size);
@@ -1573,8 +1670,9 @@ fn dc_first<S: ByteSource>(
     save(rec, 0, pred.wrapping_shl(al as u32) as i16);
 }
 
-/// Bit `k` of the block's flags marks a coefficient the scale does not
-/// keep as non-zero.
+/// The block's flags: bit `k` set when AC coefficient `k` is non-zero,
+/// whether the scale keeps its value or not; 0 for a record without
+/// flags.
 #[inline(always)]
 fn load_flags(c: &CompPlan, rec: &[u8]) -> u64 {
     if !c.flags {
@@ -1609,11 +1707,37 @@ fn ac_first<S: ByteSource>(
         *eob_run -= 1;
         return;
     }
-    let before = load_flags(c, rec);
-    let mut flags = before;
+    let mut flags = 0u64;
     let se = se as usize;
     let mut k = ss as usize;
+    // Without flags no refinement scan will be applied to this block:
+    // the `al` low bits of every magnitude stay unknown, and the value
+    // is put in the middle of the interval they leave open.
+    let centre = if c.flags { 0 } else { ((1i32 << al) - 1) >> 1 };
+    let kmax = c.kmax as usize;
     while k <= se {
+        if k > kmax {
+            // Nothing from here on is kept: symbol and amplitude bits
+            // go together.
+            let rs = inp.skip_coefficient(table) as usize;
+            let run = rs >> 4;
+            if rs & 15 == 0 {
+                if run == 15 {
+                    k += 16;
+                    continue;
+                }
+                *eob_run = (1u32 << run) - 1 + inp.bits(run as u32);
+                break;
+            }
+            k += run;
+            if k > se {
+                inp.bad = true;
+                break;
+            }
+            flags |= 1 << k;
+            k += 1;
+            continue;
+        }
         let rs = inp.symbol(table) as usize;
         let (run, size) = (rs >> 4, (rs & 15) as u32);
         if size == 0 {
@@ -1632,15 +1756,19 @@ fn ac_first<S: ByteSource>(
         let slot = c.slot[k];
         if slot != DROPPED {
             let v = inp.receive_extend(size);
-            save(rec, slot as usize, v.wrapping_shl(al as u32) as i16);
+            let mut value = v.wrapping_shl(al as u32);
+            if centre != 0 {
+                value = value.wrapping_add(if v < 0 { -centre } else { centre });
+            }
+            save(rec, slot as usize, value as i16);
         } else {
             inp.skip_bits(size);
-            flags |= 1 << k;
         }
+        flags |= 1 << k;
         k += 1;
     }
-    if c.flags && flags != before {
-        save_flags(rec, flags);
+    if c.flags && flags != 0 {
+        save_flags(rec, load_flags(c, rec) | flags);
     }
 }
 
@@ -1649,7 +1777,9 @@ fn ac_first<S: ByteSource>(
 /// gets one correction bit, read as the band is walked; the Huffman
 /// symbols say how many still-zero coefficients to pass before the
 /// next one that becomes ±1, or that the band (of this block and of
-/// the following EOB run) has no more of those.
+/// the following EOB run) has no more of those. The walk goes by the
+/// block's flags; a value is touched only when its correction bit is
+/// set and the scale keeps it.
 #[allow(clippy::too_many_arguments)]
 fn ac_refine<S: ByteSource>(
     inp: &mut Input<S>,
@@ -1661,48 +1791,51 @@ fn ac_refine<S: ByteSource>(
     eob_run: &mut u32,
     rec: &mut [u8],
 ) {
+    if !c.flags {
+        // Never scheduled without flags; a refinement scan cannot be
+        // parsed without them.
+        inp.bad = true;
+        return;
+    }
     let plus = 1i16 << al;
     let minus = (-1i16) << al;
     let before = load_flags(c, rec);
     let mut flags = before;
     let se = se as usize;
     let mut k = ss as usize;
+    // Past `kmax` no value is kept: the correction bits there are
+    // counted and dropped together. They follow the bits of the lower
+    // positions in the stream, as the positions do.
+    let kmax = c.kmax as usize;
 
-    /// Visits coefficient `k`: `false` when it is zero so far, else its
-    /// correction bit is read and applied.
+    /// The correction bit of the non-zero coefficient `k`.
     #[inline(always)]
-    fn visit<S: ByteSource>(
+    fn correct<S: ByteSource>(
         inp: &mut Input<S>,
         c: &CompPlan,
         rec: &mut [u8],
-        flags: u64,
         k: usize,
         plus: i16,
         minus: i16,
-    ) -> bool {
+    ) {
+        if inp.bit() == 0 {
+            return;
+        }
         let slot = c.slot[k];
         if slot == DROPPED {
-            if flags >> k & 1 == 0 {
-                return false;
-            }
-            inp.bit();
-            return true;
+            return;
         }
         let v = load(rec, slot as usize);
-        if v == 0 {
-            return false;
-        }
-        if inp.bit() != 0 && v & plus == 0 {
+        if v & plus == 0 {
             let step = if v >= 0 { plus } else { minus };
             save(rec, slot as usize, v.wrapping_add(step));
         }
-        true
     }
 
     if *eob_run == 0 {
         while k <= se {
             let rs = inp.symbol(table);
-            let (mut run, size) = (rs >> 4, rs & 15);
+            let (run, size) = (rs >> 4, rs & 15);
             let mut fresh = 0i16;
             if size == 0 {
                 if run != 15 {
@@ -1715,23 +1848,41 @@ fn ac_refine<S: ByteSource>(
                 }
                 fresh = if inp.bit() != 0 { plus } else { minus };
             }
-            while k <= se {
-                if !visit(inp, c, rec, flags, k, plus, minus) {
-                    if run == 0 {
-                        break;
-                    }
-                    run -= 1;
+            // Pass `run` zero coefficients, correcting the non-zero ones
+            // on the way; stop on the zero after them. `ahead` holds
+            // the flags of the positions from `k` to the band's end, so
+            // each step covers a whole stretch of zeros.
+            let mut run = run as usize;
+            let mut ahead = (flags >> k) & ((1u64 << (se - k + 1)) - 1);
+            let mut unkept = 0;
+            loop {
+                let zeros = (ahead.trailing_zeros() as usize).min(se + 1 - k);
+                if run < zeros {
+                    k += run;
+                    break;
                 }
+                run -= zeros;
+                k += zeros;
+                if k > se {
+                    break;
+                }
+                ahead >>= zeros;
+                if k > kmax {
+                    unkept += 1;
+                } else {
+                    correct(inp, c, rec, k, plus, minus);
+                }
+                ahead >>= 1;
                 k += 1;
             }
+            inp.skip_many(unkept);
             if fresh != 0 {
                 if k <= se {
                     let slot = c.slot[k];
                     if slot != DROPPED {
                         save(rec, slot as usize, fresh);
-                    } else {
-                        flags |= 1 << k;
                     }
+                    flags |= 1 << k;
                 } else {
                     inp.bad = true;
                 }
@@ -1740,15 +1891,41 @@ fn ac_refine<S: ByteSource>(
         }
     }
     if *eob_run > 0 {
-        while k <= se {
-            visit(inp, c, rec, flags, k, plus, minus);
-            k += 1;
+        // The band's remaining non-zero coefficients.
+        if k <= se {
+            let mut ahead = (flags >> k) & ((1u64 << (se - k + 1)) - 1);
+            while ahead != 0 {
+                let zeros = ahead.trailing_zeros() as usize;
+                k += zeros;
+                ahead >>= zeros;
+                if k > kmax {
+                    break;
+                }
+                correct(inp, c, rec, k, plus, minus);
+                ahead >>= 1;
+                k += 1;
+            }
+            inp.skip_many(ones(ahead));
         }
         *eob_run -= 1;
     }
-    if c.flags && flags != before {
+    if flags != before {
         save_flags(rec, flags);
     }
+}
+
+/// Number of set bits, by shifts and adds alone.
+#[inline]
+fn ones(x: u64) -> u32 {
+    fn half(mut v: u32) -> u32 {
+        v -= (v >> 1) & 0x5555_5555;
+        v = (v & 0x3333_3333) + ((v >> 2) & 0x3333_3333);
+        v = (v + (v >> 4)) & 0x0F0F_0F0F;
+        v += v >> 8;
+        v += v >> 16;
+        v & 0x3F
+    }
+    half(x as u32) + half((x >> 32) as u32)
 }
 
 /// Brings a chroma band buffer to 4:2:0 in place. `slices` MCU rows

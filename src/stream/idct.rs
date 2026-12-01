@@ -57,27 +57,111 @@ use core::num::Wrapping as W;
 type I = W<i32>;
 
 /// `√2·cos(3π/8)`.
-const ROT4_B: I = W(2217);
+const ROT4_B: i32 = 2217;
 /// `√2·(cos(π/8) − cos(3π/8))`.
-const ROT4_A_MINUS_B: I = W(3135);
+const ROT4_A_MINUS_B: i32 = 3135;
 /// `√2·(cos(π/8) + cos(3π/8))`.
-const ROT4_A_PLUS_B: I = W(7568);
+const ROT4_A_PLUS_B: i32 = 7568;
 /// `1/√2`.
-const INV_SQRT2: I = W(2896);
+const INV_SQRT2: i32 = 2896;
 /// `cos(3π/8)`.
-const ROT8_B: I = W(1567);
+const ROT8_B: i32 = 1567;
 /// `cos(π/8) − cos(3π/8)`.
-const ROT8_A_MINUS_B: I = W(2217);
+const ROT8_A_MINUS_B: i32 = 2217;
 /// `cos(π/8) + cos(3π/8)`.
-const ROT8_A_PLUS_B: I = W(5352);
+const ROT8_A_PLUS_B: i32 = 5352;
 /// `1 − 1/(√2·cos(π/16))`.
-const ONE_MINUS_D0: I = W(1143);
+const ONE_MINUS_D0: i32 = 1143;
 /// `1 − 1/(√2·cos(3π/16))`.
-const ONE_MINUS_D1: I = W(613);
+const ONE_MINUS_D1: i32 = 613;
 /// `1/(√2·cos(5π/16)) − 1`.
-const D2_MINUS_ONE: I = W(1117);
+const D2_MINUS_ONE: i32 = 1117;
 /// `4 − 1/(√2·cos(7π/16))`.
-const FOUR_MINUS_D3: I = W(1538);
+const FOUR_MINUS_D3: i32 = 1538;
+
+/// The signed binary digits of `k` (`0 < k < 2^14`) with no two
+/// adjacent non-zero digits: `k = Σ digit[i] · 2^i`, at most about a
+/// third of the digits non-zero.
+const fn signed_digits(mut k: i32) -> [i8; 16] {
+    let mut digits = [0i8; 16];
+    let mut i = 0;
+    while k != 0 {
+        if k & 1 != 0 {
+            // ±1 so that the rest is divisible by four.
+            let d = 2 - (k & 3);
+            digits[i] = d as i8;
+            k -= d;
+        }
+        k >>= 1;
+        i += 1;
+    }
+    digits
+}
+
+/// `x · K` from shifts, additions and subtractions alone: one term per
+/// non-zero signed digit of `K` (three to five for the constants here).
+/// Each term reads `x` through [`core::hint::black_box`] so the terms
+/// stay terms instead of being merged back into one multiplication,
+/// which a machine without a multiplier would run as a library loop.
+#[inline(always)]
+fn shift_add<const K: i32>(x: I) -> I {
+    let digits = const { signed_digits(K) };
+    let mut acc = W(0);
+    let mut i = 0;
+    while i < 14 {
+        if digits[i] > 0 {
+            acc += W(core::hint::black_box(x.0)) << i;
+        } else if digits[i] < 0 {
+            acc -= W(core::hint::black_box(x.0)) << i;
+        }
+        i += 1;
+    }
+    acc
+}
+
+/// `x · K` for one of the constants above: a multiplication where the
+/// machine has one, [`shift_add`] on a RISC-V without the `M` extension.
+#[inline(always)]
+fn times<const K: i32>(x: I) -> I {
+    if cfg!(all(
+        any(target_arch = "riscv32", target_arch = "riscv64"),
+        not(target_feature = "m")
+    )) {
+        shift_add::<K>(x)
+    } else {
+        x * W(K)
+    }
+}
+
+/// `value · q` by adding shifted copies of `value` for the set bits of
+/// `q` — a quantisation step is seldom longer than seven bits.
+#[inline(always)]
+fn shift_add_by(value: i32, q: u16) -> i32 {
+    let (mut acc, mut value, mut q) = (0i32, value, q);
+    while q != 0 {
+        if q & 1 != 0 {
+            acc = acc.wrapping_add(value);
+        }
+        value = value.wrapping_shl(1);
+        q >>= 1;
+    }
+    acc
+}
+
+/// Dequantisation (§A.3.4): the coefficient times its quantisation
+/// step, wrapping. A multiplication where the machine has one,
+/// [`shift_add_by`] on a RISC-V without the `M` extension.
+#[inline(always)]
+pub(super) fn dequantise(value: i32, q: u16) -> i32 {
+    if cfg!(all(
+        any(target_arch = "riscv32", target_arch = "riscv64"),
+        not(target_feature = "m")
+    )) {
+        shift_add_by(value, q)
+    } else {
+        value.wrapping_mul(q as i32)
+    }
+}
 
 /// Fraction bits the column pass leaves for the row pass.
 const PASS_BITS: usize = 2;
@@ -89,9 +173,9 @@ const CONST_BITS: usize = 12;
 fn four(s0: I, s1: I, s2: I, s3: I) -> [I; 4] {
     let e0 = (s0 + s2) << CONST_BITS;
     let e1 = (s0 - s2) << CONST_BITS;
-    let z = (s1 + s3) * ROT4_B;
-    let o0 = z + s1 * ROT4_A_MINUS_B;
-    let o1 = z - s3 * ROT4_A_PLUS_B;
+    let z = times::<ROT4_B>(s1 + s3);
+    let o0 = z + times::<ROT4_A_MINUS_B>(s1);
+    let o1 = z - times::<ROT4_A_PLUS_B>(s3);
     [e0 + o0, e1 + o1, e1 - o1, e0 - o0]
 }
 
@@ -103,20 +187,19 @@ fn eight(s: [I; 8]) -> [I; 8] {
     let t2 = s[3] + s[5];
     let t3 = s[5] + s[7];
     let base = s[1] << CONST_BITS;
-    let mid = t2 * INV_SQRT2;
-    let z = (t1 + t3) * ROT8_B;
-    let ra = z + t1 * ROT8_A_MINUS_B;
-    let rb = z - t3 * ROT8_A_PLUS_B;
+    let mid = times::<INV_SQRT2>(t2);
+    let z = times::<ROT8_B>(t1 + t3);
+    let ra = z + times::<ROT8_A_MINUS_B>(t1);
+    let rb = z - times::<ROT8_A_PLUS_B>(t3);
     let g0 = base + mid + ra;
     let g1 = base - mid + rb;
     let g2 = base - mid - rb;
     let g3 = base + mid - ra;
     // Five fraction bits into the product, twelve out of it.
-    let part = |g: I, c: I| ((g >> 7) * c + W(16)) >> 5;
-    let o0 = g0 - part(g0, ONE_MINUS_D0);
-    let o1 = g1 - part(g1, ONE_MINUS_D1);
-    let o2 = g2 + part(g2, D2_MINUS_ONE);
-    let o3 = (g3 << 2) - part(g3, FOUR_MINUS_D3);
+    let o0 = g0 - ((times::<ONE_MINUS_D0>(g0 >> 7) + W(16)) >> 5);
+    let o1 = g1 - ((times::<ONE_MINUS_D1>(g1 >> 7) + W(16)) >> 5);
+    let o2 = g2 + ((times::<D2_MINUS_ONE>(g2 >> 7) + W(16)) >> 5);
+    let o3 = (g3 << 2) - ((times::<FOUR_MINUS_D3>(g3 >> 7) + W(16)) >> 5);
     [
         e[0] + o0,
         e[1] + o1,
@@ -179,6 +262,63 @@ pub(super) fn idct_into(
         }
         return;
     }
+    // The square sizes are what 4:2:0 pictures use for every component.
+    match (nh, nv) {
+        (8, 8) => square8(blk, mask, out, stride),
+        (4, 4) => square4(blk, mask, out, stride),
+        (2, 2) => square2(blk, out, stride),
+        _ => any_size(blk, nh, nv, mask, out, stride),
+    }
+}
+
+/// 8 × 8: the column pass by columns, then the row pass.
+fn square8(blk: &[i32; 64], mask: u32, out: &mut [u8], stride: usize) {
+    let cols: [[I; 8]; 8] = core::array::from_fn(|u| {
+        if mask & (1 << u) == 0 {
+            return [W(blk[u]) << PASS_BITS; 8];
+        }
+        eight(core::array::from_fn(|v| W(blk[v * 8 + u]))).map(|v| (v + COL_BIAS) >> COL_SHIFT)
+    });
+    for y in 0..8 {
+        let v = eight(core::array::from_fn(|u| cols[u][y]));
+        let row = &mut out[y * stride..y * stride + 8];
+        for (o, v) in row.iter_mut().zip(v) {
+            *o = clamp8((v + ROW_BIAS) >> ROW_SHIFT);
+        }
+    }
+}
+
+/// 4 × 4.
+fn square4(blk: &[i32; 64], mask: u32, out: &mut [u8], stride: usize) {
+    let cols: [[I; 4]; 4] = core::array::from_fn(|u| {
+        if mask & (1 << u) == 0 {
+            return [W(blk[u]) << PASS_BITS; 4];
+        }
+        four(W(blk[u]), W(blk[8 + u]), W(blk[16 + u]), W(blk[24 + u]))
+            .map(|v| (v + COL_BIAS) >> COL_SHIFT)
+    });
+    for y in 0..4 {
+        let v = four(cols[0][y], cols[1][y], cols[2][y], cols[3][y]);
+        let row = &mut out[y * stride..y * stride + 4];
+        for (o, v) in row.iter_mut().zip(v) {
+            *o = clamp8((v + ROW_BIAS) >> ROW_SHIFT);
+        }
+    }
+}
+
+/// 2 × 2: sums and differences only.
+fn square2(blk: &[i32; 64], out: &mut [u8], stride: usize) {
+    let (a, b) = (W(blk[0]) + W(blk[8]), W(blk[0]) - W(blk[8]));
+    let (c, d) = (W(blk[1]) + W(blk[9]), W(blk[1]) - W(blk[9]));
+    let finish = |v: I| clamp8(((v << PASS_BITS) + PLAIN_BIAS) >> PLAIN_SHIFT);
+    out[0] = finish(a + c);
+    out[1] = finish(a - c);
+    out[stride] = finish(b + d);
+    out[stride + 1] = finish(b - d);
+}
+
+/// Any pair of sizes.
+fn any_size(blk: &[i32; 64], nh: usize, nv: usize, mask: u32, out: &mut [u8], stride: usize) {
     let mut t = [W(0i32); 64];
     for u in 0..nh {
         if mask & (1 << u) == 0 {
@@ -344,6 +484,61 @@ mod tests {
             differing * 50 < total,
             "{differing} of {total} samples differ from the rounded definition"
         );
+    }
+
+    /// The shift-and-add product is the product, for every constant and
+    /// operands of both signs up to wrap-around.
+    #[test]
+    fn shift_add_is_multiplication() {
+        fn check<const K: i32>() {
+            let digits = signed_digits(K);
+            let sum: i32 = digits
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| (d as i32) << i)
+                .sum();
+            assert_eq!(sum, K);
+            assert!(digits.windows(2).all(|w| w[0] == 0 || w[1] == 0), "{K}");
+            assert!(digits.iter().filter(|&&d| d != 0).count() <= 5, "{K}");
+            let mut x = 1i32;
+            for _ in 0..2000 {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                for v in [
+                    x,
+                    x >> 12,
+                    x >> 20,
+                    -(x >> 20),
+                    0,
+                    1,
+                    -1,
+                    i32::MAX,
+                    i32::MIN,
+                ] {
+                    assert_eq!(shift_add::<K>(W(v)), W(v) * W(K), "{v} x {K}");
+                    assert_eq!(times::<K>(W(v)), W(v) * W(K));
+                }
+            }
+        }
+        let mut x = 7i32;
+        for _ in 0..20_000 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let (v, q) = (x >> 14, (x & 0xFFFF) as u16);
+            for (v, q) in [(v, q), (v, q & 0xFF), (x, q), (v, 0), (v, 1), (v, 65535)] {
+                assert_eq!(shift_add_by(v, q), v.wrapping_mul(q as i32));
+                assert_eq!(dequantise(v, q), v.wrapping_mul(q as i32));
+            }
+        }
+        check::<ROT4_B>();
+        check::<ROT4_A_MINUS_B>();
+        check::<ROT4_A_PLUS_B>();
+        check::<INV_SQRT2>();
+        check::<ROT8_B>();
+        check::<ROT8_A_MINUS_B>();
+        check::<ROT8_A_PLUS_B>();
+        check::<ONE_MINUS_D0>();
+        check::<ONE_MINUS_D1>();
+        check::<D2_MINUS_ONE>();
+        check::<FOUR_MINUS_D3>();
     }
 
     /// Coefficients far outside what samples produce wrap; they do not

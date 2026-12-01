@@ -68,6 +68,11 @@ type Acc = u64;
 type Acc = u32;
 
 const ACC_BITS: u32 = Acc::BITS;
+const ACC_BYTES: usize = (Acc::BITS / 8) as usize;
+/// `0x0101…`, `0x7F7F…` and `0x8080…` of the accumulator's width.
+const ONES: Acc = Acc::MAX / 0xFF;
+const LOW_SEVEN: Acc = ONES * 0x7F;
+const TOP_BITS: Acc = ONES * 0x80;
 
 /// Bits a refill guarantees: any run of reads that totals at most this
 /// many bits needs one [`Input::ensure`] in front of it.
@@ -371,8 +376,29 @@ impl<S: ByteSource> Input<S> {
 
     /// Tops the accumulator up to at least [`REFILL_BITS`] bits; past
     /// the end of the data the bits are zeros.
-    #[inline]
+    ///
+    /// When a whole word of plain data bytes (none of them `0xFF`) is
+    /// buffered, it goes in with one shift: the bytes that fit are
+    /// counted, and the leading bits of the next byte that come along
+    /// below them are the bits that byte will put there again when its
+    /// turn comes. Otherwise byte by byte, with the `0xFF` rules.
+    #[inline(never)]
     fn refill(&mut self) {
+        if self.pos + ACC_BYTES <= self.lim {
+            let mut word = [0u8; ACC_BYTES];
+            word.copy_from_slice(&self.buf[self.pos..self.pos + ACC_BYTES]);
+            let word = Acc::from_be_bytes(word);
+            // A byte is 0xFF when its low seven bits carry into a set
+            // top bit.
+            let carries = (word & LOW_SEVEN).wrapping_add(ONES) & word & TOP_BITS;
+            if carries == 0 && self.n <= ACC_BITS - 8 {
+                let bytes = (ACC_BITS - self.n) / 8;
+                self.acc |= word >> self.n;
+                self.pos += bytes as usize;
+                self.n += bytes * 8;
+                return;
+            }
+        }
         while self.n <= ACC_BITS - 8 {
             let b = if self.pos < self.lim {
                 let b = self.buf[self.pos & (READ_BUFFER_LEN - 1)];
@@ -392,7 +418,7 @@ impl<S: ByteSource> Input<S> {
 
     /// At least `need` bits (`need <= REFILL_BITS`) are in the
     /// accumulator afterwards.
-    #[inline]
+    #[inline(always)]
     pub(super) fn ensure(&mut self, need: u32) {
         if self.n < need {
             self.refill();
@@ -442,21 +468,31 @@ impl<S: ByteSource> Input<S> {
         }
     }
 
+    /// Drops `count` bits, any `count`.
+    #[inline]
+    pub(super) fn skip_many(&mut self, mut count: u32) {
+        while count > 16 {
+            self.skip_bits(16);
+            count -= 16;
+        }
+        self.skip_bits(count);
+    }
+
     /// RECEIVE then EXTEND (§F.2.2.1, Figure F.12): the `size`-bit
     /// (`1..=15`) two's-complement-style amplitude.
-    #[inline]
+    #[inline(always)]
     pub(super) fn receive_extend(&mut self, size: u32) -> i32 {
-        let v = self.bits(size) as i32;
-        if v < (1 << (size - 1)) {
-            v - (1 << size) + 1
-        } else {
-            v
-        }
+        self.ensure(size);
+        let v = self.peek(size) as i32;
+        self.consume(size);
+        // A leading 0 bit marks a negative amplitude: `v − (2^size − 1)`.
+        let negative = (v >> (size - 1)) - 1;
+        v + (negative & ((-1 << size) + 1))
     }
 
     /// DECODE (§F.2.2.3): the next Huffman-coded symbol. An unassigned
     /// code sets [`Self::bad`] and reads as symbol 0.
-    #[inline]
+    #[inline(always)]
     pub(super) fn symbol(&mut self, table: &HuffTable) -> u8 {
         self.ensure(16);
         let window = self.peek(16);
@@ -468,6 +504,7 @@ impl<S: ByteSource> Input<S> {
         self.long_symbol(table, window)
     }
 
+    #[inline(never)]
     fn long_symbol(&mut self, table: &HuffTable, window: u32) -> u8 {
         for len in 9..=16usize {
             if window < table.limit[len] {

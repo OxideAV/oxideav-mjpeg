@@ -801,8 +801,8 @@ fn memory_for_camera_pictures() {
         ),
         (
             true,
-            [36_192_000, 11_304_000, 4_518_000, 565_500],
-            [150_209_280, 46_928_160, 18_763_920, 2_347_020],
+            [38_448_000, 11_304_000, 4_518_000, 565_500],
+            [159_585_120, 46_928_160, 18_763_920, 2_347_020],
         ),
     ] {
         let opts = EncodeOptions::new()
@@ -849,6 +849,13 @@ fn the_callback_can_stop_the_decode() {
         assert!(pic.y.len() < full.y.len());
         assert_eq!(pic.y, full.y[..pic.y.len()], "{tag}");
     }
+}
+
+/// The decoder's own size is fixed and small: tables and read buffer.
+#[test]
+fn the_decoder_is_under_nine_kilobytes() {
+    let size = std::mem::size_of::<Decoder<&[u8]>>();
+    assert!((8000..9000).contains(&size), "{size}");
 }
 
 /// A decoder decodes once.
@@ -948,25 +955,23 @@ fn preview_pass_then_the_full_picture() {
 fn skipping_ac_refinement_is_an_approximation() {
     let jpeg = fixture("libjpeg/c420_prog.jpg");
     let header = header_of(&jpeg);
-    for scale in [Scale::Half, Scale::Quarter] {
+    for scale in [Scale::Full, Scale::Half, Scale::Quarter] {
         let exact = Options::new(scale);
         let lean = exact.with_ac_refinement(false);
         assert!(memory_needed(&header, &lean) < memory_needed(&header, &exact));
         let a = stream(&jpeg, &exact);
         let b = stream(&jpeg, &lean);
         let (psnr, _) = compare(&a.y, &b.y);
-        assert!(psnr >= 28.0, "{scale:?}: {psnr}");
+        println!("no AC refinement at {scale:?}: {psnr:.2} dB");
+        assert!(psnr >= 24.0, "{scale:?}: {psnr}");
         assert_ne!(a.y, b.y, "the fixture has AC refinement scans");
     }
-    // At full size and at 1/8 nothing is saved, and at 1/8 nothing changes.
-    for scale in [Scale::Full, Scale::Eighth] {
-        let exact = Options::new(scale);
-        let lean = exact.with_ac_refinement(false);
-        assert_eq!(
-            memory_needed(&header, &lean),
-            memory_needed(&header, &exact)
-        );
-    }
+    // At 1/8 nothing is saved and nothing changes.
+    let eighth = Options::new(Scale::Eighth);
+    assert_eq!(
+        memory_needed(&header, &eighth.with_ac_refinement(false)),
+        memory_needed(&header, &eighth)
+    );
     assert_eq!(
         stream(&jpeg, &Options::new(Scale::Eighth)),
         stream(

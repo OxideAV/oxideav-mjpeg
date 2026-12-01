@@ -164,29 +164,29 @@ pub(super) fn dequantise(value: i32, q: u16) -> i32 {
 }
 
 /// Fraction bits the column pass leaves for the row pass.
-const PASS_BITS: usize = 2;
+const CARRY_BITS: usize = 2;
 /// Fraction bits of the constants.
-const CONST_BITS: usize = 12;
+const FRACTION_BITS: usize = 12;
 
-/// The 4-point kernel: `y(x)` with [`CONST_BITS`] fraction bits.
+/// The 4-point kernel: `y(x)` with [`FRACTION_BITS`] fraction bits.
 #[inline(always)]
 fn four(s0: I, s1: I, s2: I, s3: I) -> [I; 4] {
-    let e0 = (s0 + s2) << CONST_BITS;
-    let e1 = (s0 - s2) << CONST_BITS;
+    let e0 = (s0 + s2) << FRACTION_BITS;
+    let e1 = (s0 - s2) << FRACTION_BITS;
     let z = times::<ROT4_B>(s1 + s3);
     let o0 = z + times::<ROT4_A_MINUS_B>(s1);
     let o1 = z - times::<ROT4_A_PLUS_B>(s3);
     [e0 + o0, e1 + o1, e1 - o1, e0 - o0]
 }
 
-/// The 8-point kernel: `y(x)` with [`CONST_BITS`] fraction bits.
+/// The 8-point kernel: `y(x)` with [`FRACTION_BITS`] fraction bits.
 #[inline(always)]
 fn eight(s: [I; 8]) -> [I; 8] {
     let e = four(s[0], s[2], s[4], s[6]);
     let t1 = s[1] + s[3];
     let t2 = s[3] + s[5];
     let t3 = s[5] + s[7];
-    let base = s[1] << CONST_BITS;
+    let base = s[1] << FRACTION_BITS;
     let mid = times::<INV_SQRT2>(t2);
     let z = times::<ROT8_B>(t1 + t3);
     let ra = z + times::<ROT8_A_MINUS_B>(t1);
@@ -219,12 +219,12 @@ fn clamp8(v: I) -> u8 {
 
 /// Rounding and level shift of a row-pass result that carries the
 /// constants' fraction bits.
-const ROW_SHIFT: usize = CONST_BITS + PASS_BITS + 3;
+const ROW_SHIFT: usize = FRACTION_BITS + CARRY_BITS + 3;
 const ROW_BIAS: I = W((128 << ROW_SHIFT) + (1 << (ROW_SHIFT - 1)));
 /// The same for a row pass without multiplications.
-const PLAIN_SHIFT: usize = PASS_BITS + 3;
+const PLAIN_SHIFT: usize = CARRY_BITS + 3;
 const PLAIN_BIAS: I = W((128 << PLAIN_SHIFT) + (1 << (PLAIN_SHIFT - 1)));
-const COL_SHIFT: usize = CONST_BITS - PASS_BITS;
+const COL_SHIFT: usize = FRACTION_BITS - CARRY_BITS;
 const COL_BIAS: I = W(1 << (COL_SHIFT - 1));
 
 /// The sample a block has everywhere when only its DC coefficient is
@@ -275,7 +275,7 @@ pub(super) fn idct_into(
 fn square8(blk: &[i32; 64], mask: u32, out: &mut [u8], stride: usize) {
     let cols: [[I; 8]; 8] = core::array::from_fn(|u| {
         if mask & (1 << u) == 0 {
-            return [W(blk[u]) << PASS_BITS; 8];
+            return [W(blk[u]) << CARRY_BITS; 8];
         }
         eight(core::array::from_fn(|v| W(blk[v * 8 + u]))).map(|v| (v + COL_BIAS) >> COL_SHIFT)
     });
@@ -292,7 +292,7 @@ fn square8(blk: &[i32; 64], mask: u32, out: &mut [u8], stride: usize) {
 fn square4(blk: &[i32; 64], mask: u32, out: &mut [u8], stride: usize) {
     let cols: [[I; 4]; 4] = core::array::from_fn(|u| {
         if mask & (1 << u) == 0 {
-            return [W(blk[u]) << PASS_BITS; 4];
+            return [W(blk[u]) << CARRY_BITS; 4];
         }
         four(W(blk[u]), W(blk[8 + u]), W(blk[16 + u]), W(blk[24 + u]))
             .map(|v| (v + COL_BIAS) >> COL_SHIFT)
@@ -310,7 +310,7 @@ fn square4(blk: &[i32; 64], mask: u32, out: &mut [u8], stride: usize) {
 fn square2(blk: &[i32; 64], out: &mut [u8], stride: usize) {
     let (a, b) = (W(blk[0]) + W(blk[8]), W(blk[0]) - W(blk[8]));
     let (c, d) = (W(blk[1]) + W(blk[9]), W(blk[1]) - W(blk[9]));
-    let finish = |v: I| clamp8(((v << PASS_BITS) + PLAIN_BIAS) >> PLAIN_SHIFT);
+    let finish = |v: I| clamp8(((v << CARRY_BITS) + PLAIN_BIAS) >> PLAIN_SHIFT);
     out[0] = finish(a + c);
     out[1] = finish(a - c);
     out[stride] = finish(b + d);
@@ -322,7 +322,7 @@ fn any_size(blk: &[i32; 64], nh: usize, nv: usize, mask: u32, out: &mut [u8], st
     let mut t = [W(0i32); 64];
     for u in 0..nh {
         if mask & (1 << u) == 0 {
-            let v = W(blk[u]) << PASS_BITS;
+            let v = W(blk[u]) << CARRY_BITS;
             for y in 0..nv {
                 t[y * 8 + u] = v;
             }
@@ -352,10 +352,10 @@ fn any_size(blk: &[i32; 64], nh: usize, nv: usize, mask: u32, out: &mut [u8], st
             }
             2 => {
                 let (a, b) = (W(blk[u]), W(blk[8 + u]));
-                t[u] = (a + b) << PASS_BITS;
-                t[8 + u] = (a - b) << PASS_BITS;
+                t[u] = (a + b) << CARRY_BITS;
+                t[8 + u] = (a - b) << CARRY_BITS;
             }
-            _ => t[u] = W(blk[u]) << PASS_BITS,
+            _ => t[u] = W(blk[u]) << CARRY_BITS,
         }
     }
     for y in 0..nv {

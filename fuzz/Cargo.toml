@@ -190,3 +190,15 @@ name = "metadata_embed"
 path = "fuzz_targets/metadata_embed.rs"
 test = false
 doc = false
+
+# Robustness + contract target — arbitrary bytes into the streaming
+# core (`oxideav_mjpeg::stream`): every scale, DC-only, the preview
+# pass, AC refinement on and off, a source that hands out 1 … 70 000
+# bytes per read, early stop. No panic; `memory_needed` is enough and
+# one byte fewer is refused; every band is consistent. See
+# `fuzz_targets/stream_decode.rs`.
+[[bin]]
+name = "stream_decode"
+path = "fuzz_targets/stream_decode.rs"
+test = false
+doc = false

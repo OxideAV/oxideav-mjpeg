@@ -232,14 +232,14 @@ const SYNTHETIC: &[(&str, u64)] = &[
 ];
 
 const FIXTURES: &[(&str, u64)] = &[
-    ("guided", 0x8768814db777b9fd),
-    ("linear", 0x69ba5bad37ebeb14),
-    ("triangular", 0x49a8d526ac272be5),
-    ("replicate", 0x234078a71cb4a7e9),
+    ("guided", 0xfdba769ff33696da),
+    ("linear", 0x0f2bef77b8e8df10),
+    ("triangular", 0xae9639e1c3da9ca0),
+    ("replicate", 0x2e94796ce2911a4a),
 ];
 
 /// Decoded fixture pictures: the hashes cover this many.
-const FIXTURE_PICTURES: usize = 254;
+const FIXTURE_PICTURES: usize = 288;
 
 fn check(table: &[(&str, u64)], got: &[(String, u64)], name: &str) {
     if std::env::var_os("PIN_PRINT").is_some() {

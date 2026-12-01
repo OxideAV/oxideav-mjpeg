@@ -996,7 +996,16 @@ fn walk_stream(mut state: JpegState, data: &[u8]) -> Result<Walked> {
                     // sample precision must take the accumulator path,
                     // where the wider output machinery (packed CMYK / u16
                     // sample buffers) lives.
+                    // A frame of one component is never interleaved
+                    // (§A.2.2): its blocks are in raster order whatever
+                    // sampling factors it declares. `decode_scan` walks
+                    // `Hi × Vi` block groups, which is that order only
+                    // for `1 × 1`; other factors take the accumulator
+                    // path, which walks the component's own block grid.
+                    let single_plain = sof.components.len() > 1
+                        || (sof.components[0].h_factor == 1 && sof.components[0].v_factor == 1);
                     let fast_path_ok = fully_interleaved
+                        && single_plain
                         && !state.seq_accum
                         && !state.coefficients_only
                         && sof.components.len() <= 3
@@ -2776,7 +2785,11 @@ fn decode_sequential_scan_accum_diff(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let interleaved = sos.components.len() == sof.components.len();
+    // §A.2: a scan of more than one component is interleaved — also when
+    // it leaves components of the frame out (`1 < Ns < Nf`): its MCU then
+    // holds the `Hi × Vi` data units of the components it names, on the
+    // frame's MCU grid.
+    let interleaved = sos.components.len() > 1;
 
     // For an interleaved scan iterate the MCU grid; a non-interleaved scan
     // iterates the single component's full block grid — per T.81 E.1.4 the
@@ -2944,7 +2957,9 @@ fn decode_arith_scan_diff(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let interleaved = sos.components.len() == sof.components.len();
+    // §A.2: interleaved when the scan names more than one component,
+    // whether or not it names all of the frame's.
+    let interleaved = sos.components.len() > 1;
 
     // Statistics areas are bound to the table destinations the scan's
     // Td / Ta selectors name (T.81 §B.2.3: the selector "specifies both an

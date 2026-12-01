@@ -5,6 +5,10 @@
 // lives behind the `registry` feature) have no callers. Suppress the
 // resulting dead-code warnings rather than gating every helper.
 #![cfg_attr(not(feature = "registry"), allow(dead_code))]
+// On a bare-metal target (`target_os = "none"`) the crate is `no_std`
+// and consists of the [`stream`] core alone; every other module needs
+// `std` and is left out there.
+#![cfg_attr(target_os = "none", no_std)]
 
 //! JPEG / Motion-JPEG codec, pure Rust.
 //!
@@ -176,37 +180,54 @@
 //! above plus the crate-local [`MjpegFrame`] / [`MjpegPlane`] /
 //! [`MjpegPixelFormat`] / [`MjpegError`] types built only on `std`.
 
+#[cfg(not(target_os = "none"))]
 mod api;
+#[cfg(not(target_os = "none"))]
 pub mod coefficients;
+#[cfg(not(target_os = "none"))]
 pub mod convert;
+#[cfg(not(target_os = "none"))]
 pub mod decoder;
+#[cfg(not(target_os = "none"))]
 pub mod encoder;
+#[cfg(not(target_os = "none"))]
 pub mod error;
+#[cfg(not(target_os = "none"))]
 mod fused;
+#[cfg(not(target_os = "none"))]
 pub mod image;
+#[cfg(not(target_os = "none"))]
 pub mod jpeg;
+#[cfg(not(target_os = "none"))]
 pub mod metadata;
+#[cfg(not(target_os = "none"))]
 pub mod rtp;
+#[cfg(not(target_os = "none"))]
 pub mod t81;
 
-#[cfg(feature = "registry")]
+#[cfg(all(feature = "registry", not(target_os = "none")))]
 pub mod container;
 
-#[cfg(feature = "registry")]
+#[cfg(all(feature = "registry", not(target_os = "none")))]
 pub mod mjpeg_container;
 
-#[cfg(feature = "registry")]
+#[cfg(all(feature = "registry", not(target_os = "none")))]
 pub mod registry;
+
+pub mod stream;
 
 pub const CODEC_ID_STR: &str = "mjpeg";
 
 // Standalone, framework-free API. Available regardless of the
 // `registry` feature.
+#[cfg(not(target_os = "none"))]
 pub use api::{
     decode, decode_from, decode_packed_into, decode_rgb8, decode_rgb8_with, decode_rgba8,
     decode_rgba8_with, decode_with, encode, encode_rgb8, encode_rgba8, encode_to, info, probe,
 };
+#[cfg(not(target_os = "none"))]
 pub use error::{Error, MjpegError, Result};
+#[cfg(not(target_os = "none"))]
 pub use image::{
     ChromaUpsampling, ColorInfo, ColorRange, ConvertOptions, DecodeOptions, DecodeScale,
     IdctMethod, ImageInfo, JpegImage, Metadata, MjpegFrame, MjpegPixelFormat, MjpegPlane,
@@ -215,6 +236,7 @@ pub use image::{
 
 // General T.81 writer surface (the one JPEG encoder sibling crates
 // build on): typed options plus the frame / table-set primitives.
+#[cfg(not(target_os = "none"))]
 pub use t81::{
     ArithConditioning, ColorSignalling, EncodeOptions, EncodedJpeg, EntropyCoding, HuffSpec,
     HuffStats, HuffmanTables, JpegComponent, JpegFrame, JpegProcess, JpegTableSet, MarkerOrder,
@@ -223,6 +245,7 @@ pub use t81::{
 
 // Coefficient-level access (#21): read / render / write the quantised
 // DCT coefficients and tables.
+#[cfg(not(target_os = "none"))]
 pub use coefficients::{
     CoefficientComponent, JpegCoefficients, decode_coefficients, encode_coefficients,
     read_coefficients, read_coefficients_with,
@@ -230,9 +253,11 @@ pub use coefficients::{
 
 // Metadata carriage: the marker-order rule, the limits and the
 // embed / strip / read helpers every writer and reader share.
+#[cfg(not(target_os = "none"))]
 pub use metadata::{JfifPolicy, embed_metadata, read_metadata, strip_metadata};
 
 /// Historical name of [`EncodeOptions`].
+#[cfg(not(target_os = "none"))]
 #[deprecated(since = "0.1.10", note = "renamed to `EncodeOptions`")]
 pub type JpegEncodeOptions = EncodeOptions;
 
@@ -240,6 +265,7 @@ pub type JpegEncodeOptions = EncodeOptions;
 // dimensions / components / chroma-subsampling / colour hint without
 // running the entropy decoder. Standalone surface, no `oxideav-core`
 // dependency.
+#[cfg(not(target_os = "none"))]
 pub use jpeg::inspect::{
     AdobeApp14, AdobeColorTransform, ChromaSubsampling, ColorHint, IccProfileApp2Chunk,
     IccProfileChunks, InspectedComponent, JfifApp0, JfifUnits, JfxxApp0, JfxxThumbnail,
@@ -250,13 +276,13 @@ pub use jpeg::inspect::{
 // Framework-integrated API (`oxideav-core`-dependent). Gated behind
 // `registry` so image-library callers can build the crate without
 // dragging in `oxideav-core`.
-#[cfg(feature = "registry")]
+#[cfg(all(feature = "registry", not(target_os = "none")))]
 pub use registry::{
     __oxideav_entry, MjpegDecoderOptions, MjpegEncoderOptions, register, register_codecs,
     register_containers,
 };
 
-#[cfg(all(test, feature = "registry"))]
+#[cfg(all(test, feature = "registry", not(target_os = "none")))]
 mod register_tests {
     use oxideav_core::RuntimeContext;
 

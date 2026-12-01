@@ -39,6 +39,12 @@ default = ["registry"]
 # just want the standalone `decode` / `encode` API.
 registry = ["dep:oxideav-core"]
 
+[lints.rust]
+# `--cfg oxideav_mjpeg_acc32` makes the `stream` core use its 32-bit bit
+# accumulator on a 64-bit host, so the path 32-bit targets take can be
+# tested there.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(oxideav_mjpeg_acc32)'] }
+
 [dev-dependencies]
 # dlsym (Karpelès Lab) powers the `dlopen`-based libturbojpeg interop in
 # `tests/external_roundtrip.rs`: the system shared library is loaded at

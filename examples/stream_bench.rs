@@ -62,6 +62,36 @@ fn best(repeats: usize, mut run: impl FnMut()) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+fn options_are_exact(name: &str) -> bool {
+    !name.contains("no AC refinement")
+}
+
+/// The luma plane of a decode, rows packed.
+fn luma(jpeg: &[u8], options: &Options) -> Vec<u8> {
+    let mut decoder = Decoder::new(jpeg);
+    let header = decoder.read_header().expect("header");
+    let mut work = vec![0u8; memory_needed(&header, options)];
+    let mut out = Vec::new();
+    decoder
+        .decode(options, &mut work, |band| {
+            for row in 0..band.rows as usize {
+                out.extend_from_slice(&band.y[row * band.y_stride..][..band.width as usize]);
+            }
+            Flow::Continue
+        })
+        .expect("stream decode");
+    out
+}
+
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    let sq: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| (x as i64 - y as i64).pow(2) as u64)
+        .sum();
+    10.0 * (255.0 * 255.0 * a.len() as f64 / sq.max(1) as f64).log10()
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let path = args
@@ -130,6 +160,15 @@ fn main() {
             "{name:<22} {stream_ms:>10.1} {:>9.2} {need:>12}",
             stream_ms / megapixels
         );
+        if !options_are_exact(name) {
+            // How far the approximation is from the exact decode.
+            let exact = luma(&jpeg, &Options::new(options.scale()));
+            let approx = luma(&jpeg, &options);
+            print!(
+                "   luma PSNR {:.2} dB against the exact decode",
+                psnr(&exact, &approx)
+            );
+        }
         if let Some(scale) = whole_scale {
             let opts = DecodeOptions::new().with_scale(scale);
             let whole_ms = best(repeats, || {

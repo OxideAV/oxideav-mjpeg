@@ -1,0 +1,26 @@
+# A minimal bare-metal user of `oxideav_mjpeg::stream`: no `std`, no
+# allocator, no floating point. CI links it for the bare-metal targets
+# and inspects its symbols (`check.sh`); it is not part of the published
+# crate and not a member of any workspace.
+[package]
+name = "stream-bare-metal"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+oxideav-mjpeg = { path = "../..", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# `cargo build --profile small`: the same, optimised for size.
+[profile.small]
+inherits = "release"
+opt-level = "s"
+
+[workspace]

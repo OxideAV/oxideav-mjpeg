@@ -90,6 +90,8 @@ use huff::HuffTable;
 use idct::{flat_sample, idct_into, mask_bit};
 use input::Input;
 
+#[cfg(not(target_os = "none"))]
+pub use input::ReadSource;
 pub use input::{ByteSource, READ_BUFFER_LEN};
 
 /// Why a decode did not complete.

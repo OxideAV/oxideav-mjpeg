@@ -547,9 +547,9 @@ fn other_sampling_factors_agree() {
     conclude(&t);
 }
 
-/// A grey frame whose only component has factors other than 1 × 1: a
-/// single-component scan is not interleaved, so its blocks are in
-/// raster order whatever the factors (§A.2.2).
+/// Grey frames from coefficient records whose component declares
+/// factors other than 1 × 1 (the writer codes one component as 1 × 1;
+/// `foreign_streams_agree` has files that keep such factors).
 #[test]
 fn grey_with_sampling_factors_agrees() {
     let mut t = tally();
@@ -600,8 +600,10 @@ fn chroma_of_444_is_the_next_scale_down() {
 }
 
 /// Streams other encoders wrote (the committed fixtures): sequential
-/// and progressive with successive approximation, restart intervals,
-/// 4:4:4 … 4:1:1, grey, tiny pictures.
+/// in one scan, in one scan per component and as luma then both chroma
+/// components; progressive with spectral selection only and with up to
+/// three successive-approximation passes, DC interleaved and not;
+/// restart intervals; 4:4:4 … 4:1:1 and 4:4:0; grey; tiny pictures.
 #[test]
 fn foreign_streams_agree() {
     let mut seen = 0;
@@ -631,12 +633,69 @@ fn foreign_streams_agree() {
         "arith/huff_1x1.jpg",
         "arith/huff_2x1.jpg",
         "arith/huff_2x2.jpg",
+        "stream/pic_420.jpg",
+        "stream/pic_420_y_then_cbcr.jpg",
+        "stream/pic_420_three_scans.jpg",
+        "stream/pic_420_prog_a.jpg",
+        "stream/pic_422_prog_c_rst.jpg",
+        "stream/pic_444_prog_b.jpg",
+        "stream/pic_411_prog_a_rst.jpg",
+        "stream/pic_440_prog_c.jpg",
+        "stream/pic_grey_prog_g_rst.jpg",
+        "stream/grey_1x1.jpg",
+        "stream/grey_2x2.jpg",
+        "stream/grey_2x2_rst.jpg",
+        "stream/grey_4x1.jpg",
+        "stream/grey_1x2_prog.jpg",
     ] {
         check(name, &fixture(name), &mut t);
         seen += 1;
     }
-    assert_eq!(seen, 24);
+    assert_eq!(seen, 38);
     conclude(&t);
+}
+
+/// Local measurement, skipped unless `OXIDEAV_MJPEG_STREAM_CORPUS`
+/// names a directory: every `.jpg` in it goes through [`check`]. The
+/// README's foreign-stream count comes from this.
+#[test]
+fn corpus_of_foreign_streams() {
+    let Ok(dir) = std::env::var("OXIDEAV_MJPEG_STREAM_CORPUS") else {
+        return;
+    };
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .expect("corpus directory")
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "jpg"))
+        .collect();
+    names.sort();
+    let (mut pass, mut failed) = (0, Vec::new());
+    let mut t = tally();
+    for path in &names {
+        let jpeg = std::fs::read(path).unwrap();
+        let tag = path.file_name().unwrap().to_string_lossy().into_owned();
+        let mut local = tally();
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check(&tag, &jpeg, &mut local);
+        }))
+        .is_ok();
+        if ok {
+            pass += 1;
+            t.samples += local.samples;
+            t.off_model += local.off_model;
+            t.worst_psnr = t.worst_psnr.min(local.worst_psnr);
+        } else {
+            failed.push(tag);
+        }
+    }
+    println!(
+        "corpus: {pass} of {} streams agree at all four scales; {} of {} samples one level off the model; lowest luma PSNR {:.2} dB",
+        names.len(),
+        t.off_model,
+        t.samples,
+        t.worst_psnr
+    );
+    assert!(failed.is_empty(), "{} failed: {failed:?}", failed.len());
 }
 
 // ---------------------------------------------------------------------
@@ -665,6 +724,14 @@ fn sample_streams() -> Vec<(String, Vec<u8>)> {
         }
     }
     out.push(("c420_prog".into(), fixture("libjpeg/c420_prog.jpg")));
+    for name in [
+        "pic_420_y_then_cbcr",
+        "pic_422_prog_c_rst",
+        "pic_411_prog_a_rst",
+        "pic_grey_prog_g_rst",
+    ] {
+        out.push((name.into(), fixture(&format!("stream/{name}.jpg"))));
+    }
     out.push(("c422_rst".into(), fixture("libjpeg/c422_rst.jpg")));
     out
 }
@@ -808,7 +875,8 @@ fn a_second_decode_is_refused() {
 #[test]
 fn dc_only_is_the_eighth_picture() {
     for (tag, jpeg) in sample_streams() {
-        if tag == "c420_prog" {
+        // (Not the fixtures whose DC scan is refined later.)
+        if tag == "c420_prog" || tag.contains("_prog_") {
             continue;
         }
         let eighth = stream(&jpeg, &Options::new(Scale::Eighth));
@@ -1082,6 +1150,7 @@ fn for_target_mirrors_the_whole_picture_decoder() {
 fn out_of_scope_streams_are_unsupported() {
     for (name, want) in [
         ("arith/arith_gray.jpg", Unsupported::Arithmetic),
+        ("stream/pic_420_arith.jpg", Unsupported::Arithmetic),
         ("arith/arith_prog_rst.jpg", Unsupported::Arithmetic),
         ("arith/huff_p12_2x2.jpg", Unsupported::Precision),
         ("arith/huff_cmyk.jpg", Unsupported::Components),
@@ -1129,6 +1198,7 @@ fn truncated_files_give_what_they_hold() {
         let options = Options::new(Scale::Half);
         let full = stream(&jpeg, &options);
         let progressive = header_of(&jpeg).process() == Process::Progressive;
+        let buffered = header_of(&jpeg).needs_coefficient_store();
         let step = (jpeg.len() / 97).max(1);
         let mut cut = 0;
         while cut < jpeg.len() {
@@ -1141,7 +1211,7 @@ fn truncated_files_give_what_they_hold() {
                 Err(Error::Truncated) => {}
                 other => panic!("{tag} cut {cut}: {other:?}"),
             }
-            if !progressive && pic.w > 0 {
+            if !buffered && pic.w > 0 {
                 // Bands before the one that met the cut are the
                 // picture's own rows.
                 let good = pic.y.len() - pic.last_rows * pic.w;
@@ -1245,4 +1315,24 @@ fn source_errors_are_passed_through() {
             assert_eq!(result, Err(Error::Source(77)), "{tag} budget {budget}");
         }
     }
+}
+
+/// `ReadSource` adapts any `std::io::Read`.
+#[test]
+fn read_source_adapts_std_readers() {
+    use oxideav_mjpeg::stream::ReadSource;
+    let (_, jpeg) = sample_streams().swap_remove(1);
+    let options = Options::new(Scale::Quarter);
+    let want = stream(&jpeg, &options);
+    let mut dec = Decoder::new(ReadSource(std::io::Cursor::new(&jpeg)));
+    let header = dec.read_header().unwrap();
+    let mut work = vec![0u8; memory_needed(&header, &options)];
+    let mut pic = blank(&header, Scale::Quarter);
+    let result = dec.decode(&options, &mut work, |band| {
+        collect(&mut pic, band);
+        Flow::Continue
+    });
+    assert!(matches!(result, Ok(Outcome::Complete)));
+    pic.last_rows = want.last_rows;
+    assert_eq!(pic, want);
 }

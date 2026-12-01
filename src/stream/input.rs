@@ -38,6 +38,25 @@ impl<S: ByteSource + ?Sized> ByteSource for &mut S {
     }
 }
 
+/// A [`ByteSource`] over any [`std::io::Read`] (hosted targets only).
+#[cfg(not(target_os = "none"))]
+#[derive(Debug)]
+pub struct ReadSource<R>(pub R);
+
+#[cfg(not(target_os = "none"))]
+impl<R: std::io::Read> ByteSource for ReadSource<R> {
+    type Error = std::io::Error;
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        loop {
+            match self.0.read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                other => return other,
+            }
+        }
+    }
+}
+
 /// Bytes the decoder asks its source for at a time (the size of the
 /// read buffer inside [`super::Decoder`]).
 pub const READ_BUFFER_LEN: usize = 512;

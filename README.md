@@ -14,6 +14,12 @@ zero C dependencies. One decoder behind two doors:
   `mjpeg` codec + `jpeg` / `mjpeg-raw` containers in the `oxideav-core`
   registry, each video packet one complete JPEG.
 
+Next to it, a **streaming core for small machines**
+(`oxideav_mjpeg::stream`, `no_std`, no allocation, integers only):
+one pass over the file, scaled decode into 4:2:0 bands, one
+caller-provided work buffer of a size known beforehand — see
+[Streaming core](#streaming-core-no_std-bounded-memory).
+
 Decodes every T.81 SOFn family — baseline (SOF0), extended-sequential
 (SOF1 / SOF9), progressive (SOF2 / SOF10), lossless (SOF3 / SOF11) and
 the full hierarchical mode (Annex J, DHP-introduced spatial-lossless and
@@ -542,6 +548,254 @@ Not covered:
 * Streams whose dequantised coefficients exceed 16 bits
   (`|S · Q| > 32767`, beyond any 8-bit FDCT output).
 
+## Streaming core (`no_std`, bounded memory)
+
+`oxideav_mjpeg::stream` is a second, self-contained decoder for
+machines where the picture is far larger than the memory — a soft CPU
+showing a 12 or 50 megapixel photograph on a 1280 × 720 panel. It is
+written against `core` alone: no `std`, no allocation, no floating
+point, no `unsafe`.
+
+* **One pass, no seeking.** The file is pulled front to back through a
+  `ByteSource` (`read(&mut [u8]) -> Result<usize, E>`), 512 bytes at a
+  time. `&[u8]` is a source; `ReadSource` wraps any `std::io::Read` on
+  hosted targets.
+* **Scaled while decoding.** 1/1, 1/2, 1/4 or 1/8 (`Scale`, with
+  `Scale::for_target` to pick the strongest reduction that still covers
+  a size), by the 8-, 4-, 2- and 1-point forms of the §A.3.3 inverse
+  transform in 32-bit fixed point. The full-size picture never exists.
+* **Bands out.** A callback receives one MCU row of the reduced picture
+  at a time as 8-bit Y, Cb, Cr planes in 4:2:0, top to bottom, and can
+  stop the decode. Whatever the file's sampling (4:4:4, 4:2:2, 4:4:0,
+  4:2:0, 4:1:1, 4:1:0 and their multi-block forms), chroma leaves at
+  half the luma size: finer chroma is reconstructed at half the points
+  per block in the transform domain (at 1/8, where a block is one
+  sample, neighbours are averaged with rounding), coarser chroma is
+  repeated. Siting is JFIF's (T.871 §9): a chroma sample is the mean of
+  the area of the four luma samples it covers. Grey pictures deliver
+  luma only.
+* **One work buffer.** Everything whose size depends on the picture
+  lives in a caller-provided `&mut [u8]`; `memory_needed(&header,
+  &options)` is the exact requirement — the decoder runs with that many
+  bytes and refuses one fewer (`Error::WorkBufferTooSmall`) before
+  delivering anything. The `Decoder` itself is a fixed 8.4 kB (read
+  buffer, quantisation and Huffman tables).
+* **Header first.** `read_header` reads up to the first scan and
+  reports size, process (baseline / extended sequential / progressive),
+  component count and sampling factors, the restart interval, whether
+  the frame needs its coefficients kept, and the Exif orientation (1–8
+  from the Orientation field of the `APP1` 0th IFD, either byte order;
+  1 when absent). The orientation is reported, not applied.
+* **Previews.** `Options::dc_only()` is the fastest picture: 1/8 size
+  from DC coefficients alone; of a progressive file only the first DC
+  scan is read and the rest of the file is never pulled from the
+  source. `Options::with_preview_pass(true)` delivers a progressive
+  picture twice in one pass over the file — once as soon as every
+  component's first DC scan is in (`Band::preview`), then complete.
+
+```rust
+use oxideav_mjpeg::stream::{Decoder, Flow, Options, Scale, memory_needed};
+
+fn show(jpeg: &[u8], work: &mut [u8]) -> Result<(), oxideav_mjpeg::stream::Error<core::convert::Infallible>> {
+    let mut decoder = Decoder::new(jpeg);            // any `ByteSource`
+    let header = decoder.read_header()?;             // up to the first scan
+    let scale = Scale::for_target(header.width(), header.height(), 1280, 720);
+    let options = Options::new(scale);
+    let need = memory_needed(&header, &options);     // exact, in bytes
+    decoder.decode(&options, &mut work[..need], |band| {
+        for row in 0..band.rows as usize {
+            let luma = &band.y[row * band.y_stride..][..band.width as usize];
+            let _ = (band.y0 as usize + row, luma);  // row of the reduced picture
+        }
+        for row in 0..band.c_rows as usize {
+            let cb = &band.cb[row * band.c_stride..][..band.c_width as usize];
+            let cr = &band.cr[row * band.c_stride..][..band.c_width as usize];
+            let _ = (band.c_y0 as usize + row, cb, cr);
+        }
+        Flow::Continue                               // or `Flow::Stop`
+    })?;
+    Ok(())
+}
+```
+
+**Packaging.** The module is part of every build of the crate. On a
+bare-metal target (`target_os = "none"`) the crate is `#![no_std]` and
+consists of this module alone — every other module needs `std` and is
+compiled out — so a firmware depends on it with
+
+```toml
+oxideav-mjpeg = { version = "0.1", default-features = false }
+```
+
+and nothing changes for hosted users, with or without default features.
+CI builds it for `riscv32i`, `riscv32im` and `riscv64imac`
+(`-unknown-none-elf`), links a minimal program that decodes with it
+(`tests/baremetal`) and fails if that program contains an allocator or a
+floating-point support routine.
+
+**What it decodes.** 8-bit Huffman-coded DCT frames — baseline (`SOF0`),
+extended sequential (`SOF1`), progressive (`SOF2`, spectral selection
+and successive approximation) — with one component or three (Y, Cb,
+Cr), restart intervals, any scan layout (sequential frames in one scan,
+one scan per component, or luma then both chroma components). Twelve-bit
+samples, arithmetic coding, the lossless process, hierarchical
+sequences, four components, RGB-coded frames (Adobe transform 0) and a
+line count deferred to `DNL` end in `Error::Unsupported(..)`.
+
+**Damaged files.** Hostile input ends in an error, never in a panic, an
+unbounded loop or an out-of-bounds access. Bands delivered before an
+error are good to show: a file that ends early yields the rows (or, for
+a progressive file, the scans) it holds and then `Error::Truncated`;
+damage inside the entropy-coded data is decoded through and reported as
+`Error::Malformed` at the end.
+
+### Memory
+
+A frame coded as one interleaved sequential scan needs the band buffers
+only: one MCU row of reduced output. A progressive frame (or a
+sequential one split over several scans) keeps, until its last scan, 16
+bits for each quantised coefficient the scale uses — per block 64 at
+full size, 16 at 1/2, 4 at 1/4, 1 at 1/8 — plus, above 1/8, eight bytes
+per block of flags saying which of its 63 AC coefficients are non-zero:
+a refinement scan cannot be parsed without knowing that of every
+coefficient, kept or not (§G.1.2.3). At 1/8 the AC scans are not
+entropy-decoded at all; the decoder searches for the next marker.
+`Options::with_ac_refinement(false)` drops the flags and passes over
+the AC refinement scans (and AC scans holding no kept coefficient) the
+same way: AC coefficients keep the precision of their first scan, each
+placed in the middle of the interval its missing low bits leave open.
+
+`memory_needed` for 4:2:0 pictures, in bytes (`tests/stream.rs` pins
+the first two blocks):
+
+| Picture | Frame | 1/1 | 1/2 | 1/4 | 1/8 |
+|---------|-------|----:|----:|----:|----:|
+| 12 MP (4000 × 3000) | sequential, one scan | 96 000 | 24 000 | 6 000 | 1 500 |
+| 12 MP | progressive | 38 448 000 | 11 304 000 | 4 518 000 | 565 500 |
+| 12 MP | progressive, no AC refinement | 36 192 000 | 9 048 000 | 2 262 000 | 565 500 |
+| 50 MP (8160 × 6120) | sequential, one scan | 195 840 | 48 960 | 12 240 | 3 060 |
+| 50 MP | progressive | 159 585 120 | 46 928 160 | 18 763 920 | 2 347 020 |
+| 50 MP | progressive, no AC refinement | 150 209 280 | 37 552 320 | 9 388 080 | 2 347 020 |
+
+For a 1280 × 720 panel `Scale::for_target` picks 1/2 for the 12 MP
+picture (2000 × 1500) and 1/4 for the 50 MP one (2040 × 1530).
+
+### Multiplications
+
+All arithmetic is 32-bit integer. Per block, in the worst case (every
+column holds an AC coefficient):
+
+| Scale | Luma block | Dequantisation | Transform | Per output sample |
+|-------|-----------|---------------:|----------:|------------------:|
+| 1/1 | 8 × 8 | ≤ 64 | 16 passes × 11 = 176 | ≤ 2.75 + 1 |
+| 1/2 | 4 × 4 | ≤ 16 | 8 passes × 3 = 24 | ≤ 1.5 + 1 |
+| 1/4 | 2 × 2 | ≤ 4 | 0 | ≤ 1 |
+| 1/8 | 1 | 1 | 0 | 1 |
+
+Dequantisation multiplies only non-zero coefficients the scale keeps; a
+column without AC coefficients skips its pass, and a block with none is
+one shift. The reduction to 4:2:0 and the band hand-over multiply
+nothing. On a RISC-V target without the `M` extension the transform
+constants are applied as three to five shifted additions and
+dequantisation as one addition per set bit of the quantisation step, so
+no product goes through the support library's multiplication loop; with
+`M` they are plain multiplications. Without a multiplier, 1/4 and 1/8
+are the scales to prefer.
+
+### Measured
+
+**Agreement** (`tests/stream.rs`; every plane, all four scales).
+Against the whole-picture decoder at the same scale, where both run the
+same transform (luma always, chroma of a 4:2:0 file), the two differ by
+rounding only — integers here, `f32` there: never more than one level,
+asserted to reach 50 dB. Against an `f64` evaluation of the reduced
+§A.3.3 transform over each stream's own quantised coefficients
+(`read_coefficients`), followed by the documented averaging or
+repetition, every sample of every layout is within one level.
+
+| Streams | Agree | One level off the `f64` model | Lowest luma PSNR against the whole-picture decoder |
+|---------|------:|------------------------------:|---------------------------------------------------:|
+| this crate's encoder: 9 sizes from 1 × 1, 5 layouts, sequential / progressive, 3 restart and quality settings | 270 / 270 | < 3 % (asserted) | ≥ 50 dB (asserted) |
+| hand-built coefficient records: 4:4:0, 4:1:0 and multi-block sampling factors | 120 / 120 | < 3 % (asserted) | ≥ 50 dB (asserted) |
+| committed foreign fixtures | 38 / 38 | < 3 % (asserted) | ≥ 50 dB (asserted) |
+| local corpus of black-box encoders | 1015 / 1015 | 1.01 % of 45.3 M samples | 60.75 dB |
+
+The local corpus is 7 synthetic pictures from 16 × 8 to 317 × 211
+through `cjpeg` (8 sampling settings × sequential / progressive × 3
+qualities, restart intervals in MCUs and in rows, five scan scripts:
+three successive-approximation passes, DC not interleaved, spectral
+selection in six bands, sequential in one scan per component and as
+luma then Cb + Cr; grey), `ffmpeg` (4:2:0 / 4:2:2 / 4:4:4, four
+quantiser settings, optimal tables) and `magick` (five samplings,
+sequential and progressive); run with
+`OXIDEAV_MJPEG_STREAM_CORPUS=<dir> cargo test --release --test stream corpus`.
+Its first run counted 959 of 1015: the 56 disagreements were all
+sequential frames whose second scan holds Cb and Cr together, and it
+was the whole-picture decoder that misread them (fixed, see the
+changelog; the streaming core matched a black-box decoder on them).
+
+Also covered there: the same output whether the source hands out 1, 7,
+512 or 65 536 bytes per read; a work buffer of exactly `memory_needed`
+bytes works and one byte fewer is refused; early stop; DC-only (on a
+progressive fixture less than a third of the file is pulled from the
+source); the preview pass; every prefix of a file (no panic; the bands
+before the cut are the picture's own rows); 2 100 randomly damaged
+files under four option sets each; Exif orientation 1–8 in both byte orders and at three IFD
+offsets.
+
+**Speed** (`cargo run --release --example stream_bench -- <file>`):
+CPU time of the decoding thread, fastest of 12 to 15 runs, file in
+memory, on an Apple M5 Max — a host figure, in milliseconds per coded
+megapixel. Inputs: one photograph-like 4000 × 3000 picture (fractal
+cloud texture, fractal edges and noise), 4:2:0, quality 94, as a
+3.62 MB baseline file and a 3.28 MB progressive file (ten scans, two
+successive-approximation passes), both from a black-box encoder.
+
+| 12 MP 4:2:0 | 1/1 | 1/2 | 1/4 | 1/8 | DC only |
+|-------------|----:|----:|----:|----:|--------:|
+| sequential, streaming core | 4.54 | 3.13 | 2.31 | 2.16 | 2.03 |
+| sequential, whole-picture decoder | 2.88 | 2.20 | 1.86 | 1.82 | — |
+| progressive, streaming core | 8.93 | 6.31 | 4.77 | 0.36 | 0.15 |
+| progressive, streaming core, no AC refinement | — | 2.33 | 1.34 | — | — |
+| progressive, whole-picture decoder | 6.01 | 5.08 | 4.94 | 4.96 | — |
+
+Where both decoders read every bit of the file the whole-picture
+decoder is the faster one on this host — its transform runs eight `f32`
+lanes at a time, this core is scalar integer code for machines without
+a floating-point unit. The core is ahead where it reads less: a
+progressive file at 1/8 is decoded from its DC scans alone (14 times
+faster), DC-only stops after the first of them (4000 × 3000 in 1.8 ms),
+and without AC refinement 1/4 takes 16 ms. The picture without AC
+refinement is 45.5 dB (1/2) and 53.9 dB (1/4) from the exact one on
+this file (luma). The same picture enlarged to 8160 × 6120 (50 MP, 8.2
+and 7.9 MB) decodes at 3.40 / 2.03 / 1.54 / 1.55 ms per megapixel
+(sequential) and 6.30 / 4.55 / 3.59 / 0.33 (progressive), DC-only 0.16;
+the whole-picture decoder declines a picture that large.
+
+The first working version measured, same files and method, sequential
+5.33 / 3.41 / 2.52 / 2.21 and progressive 15.68 / 10.93 / 7.84 / 0.43.
+Between the two: the bit reader takes a word of plain bytes at a time;
+refinement scans and the reconstruction go by the per-block flags
+instead of visiting every coefficient; block loops add offsets instead
+of multiplying indices; the square transforms have their own code.
+
+**Code size.** `.text` of `tests/baremetal` — the core plus a program
+that decodes with both `Options::dc_only()` and a scaled decode with the
+preview pass — built with LTO, `panic = "abort"`:
+
+| Target | `opt-level = 3` | `opt-level = "s"` |
+|--------|----------------:|------------------:|
+| `riscv32i-unknown-none-elf` | 44 452 | 37 828 |
+| `riscv32im-unknown-none-elf` | 39 460 | 31 152 |
+| `riscv64imac-unknown-none-elf` | 31 092 | 23 958 |
+
+No allocator and no floating-point support routine is linked
+(`tests/baremetal/check.sh`, run by CI for the three targets); on
+`riscv32i` the transform contains no call to the multiplication routine.
+
+**Fuzzing.** `stream_decode` (see [Fuzzing](#fuzzing)): 398 000
+executions in 11 minutes locally, no findings.
+
 ## Coefficient level
 
 `read_coefficients(bytes)` stops after the entropy decoder (#21):
@@ -666,7 +920,7 @@ are `Error::Unsupported`.
   `Gray10Le` / `Gray16Le` under a DCT process, an Exif block over
   65 527 bytes, an XMP packet over 65 502 bytes, an ICC profile over
   16 707 345 bytes (255 chunks).
-* Hostile input returns `Error`, never panics — fourteen fuzz targets
+* Hostile input returns `Error`, never panics — sixteen fuzz targets
   (`fuzz/`), `standalone_api` and `metadata_embed` among them, run
   daily.
 * Not decoded: bare differential frames (SOF5–7 / SOF13–15) outside a
@@ -1894,10 +2148,20 @@ Not supported (decoder returns `Error::Unsupported`):
 
 ## Fuzzing
 
-The `fuzz/` sub-crate runs fourteen cargo-fuzz harnesses against the
+The `fuzz/` sub-crate runs sixteen cargo-fuzz harnesses against the
 public encoder + decoder + RTP surface, executed daily by the
-org-wide reusable fuzz workflow (60-minute budget, ~4.5 min/target):
+org-wide reusable fuzz workflow (60-minute budget, ~4 min/target):
 
+- `stream_decode` — arbitrary bytes through the streaming core
+  (`oxideav_mjpeg::stream`): the first two bytes pick the scale,
+  DC-only, the preview pass, AC refinement on or off, how many bytes
+  the source hands out per read (1 … 70 000) and after how many bands
+  the callback stops. Asserts that the call returns, that every band is
+  consistent (rows inside the reduced picture and contiguous from the
+  top, slices long enough for `stride × rows`, chroma half the luma
+  size), that a work buffer of exactly `memory_needed` bytes suffices
+  and that one byte fewer is refused before any band. 11 minutes
+  locally: 398 000 executions, no findings.
 - `metadata_embed` — the metadata marker paths: arbitrary bytes into
   `read_metadata` / `embed_metadata` (fuzz-sized ICC / Exif / XMP
   blobs at the limit bands, a fuzz-chosen `JfifPolicy`) /

@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.17](https://github.com/OxideAV/oxideav-mjpeg/compare/v0.1.16...v0.1.17) - 2026-12-01
+
+### Other
+
+- transform shift constants named for what they hold
+- README / CHANGELOG: the streaming core — API, packaging, memory table, multiplication counts, measured agreement, speed and code size
+- stream_bench lifts the whole-picture decoder's limits and says when it declines
+- stream_bench takes a case filter and reports the PSNR of the approximate modes
+- faster entropy decode and reconstruction; products without a multiplier on RISC-V lacking M
+- stream_bench times the streaming core against the whole-picture decoder
+- build the streaming core for three bare-metal RISC-V targets and inspect the linked program
+- stream_decode target for the streaming core
+- ReadSource over std readers; tests over foreign scan layouts and a local corpus hook
+- scans of part of a frame's components, and single components with sampling factors
+- a streaming, bounded-memory, integer-only decoder core written against core alone
+- luma-guided rows at the 4:1 ratio of 4:1:1 formed boundary by boundary
+- README / CHANGELOG: the four chroma reconstructions by their mathematics, packed layouts, registry scale, measured RGB output times and stage shares
+- guided rows of a 4:2:0 pair interpolated together; bench cases for the opt-in reconstructions
+- decode_packed_into; Linear at 4:1 in integers; guided hand-over rounded without limiting
+- registry decoder: scale option (1, 1/2, 1/4, 1/8)
+- 8-bit YCbCr to packed pixels row by row; BGR / BGRA layouts and write into a caller buffer
+- RGB / RGBA output of every chroma reconstruction and YCbCr kernel pinned by hash
+- reduced-size decode cases in the full_size group
+- stage shares of a serial decode, before / after of the entropy and block-reconstruction pass, worker and reduced-size timings
+- coefficient frames reconstructed in block rows under the thread budget; 4 x 4 corner path in the float IDCT
+- decode at 1/2, 1/4 or 1/8 size: DecodeScale, reduced inverse transform per block
+- symbols read off a buffered word with no per-symbol checks, top-up in bulk; component grids become the output planes
+- last coefficient read off the stop position; README / CHANGELOG re-measured on a quiet machine
+- x86-64 ratios re-measured on a quiet machine
+- lossless arithmetic tail as a settled class-pair table
+- decode-mode golden pins on coefficient-built streams; SA vs SS progressive equivalence replaces the ignored debug test
+- arithmetic coding of the lossless process (SOF11) in the general writer
+- empty columns left out; bench: replicated-chroma and grey decode; README: decode tables and stage shares
+- luma-guided reconstruction as a row stream, grey / packed RGB by rows
+- settled tail of an ended lossless arithmetic code string, call-free rounding on the remaining paths, deblock on an empty frame
+- extent-bounded IDCT, call-free sample store, running non-zero masks for refinement scans
+- shared luma statistics, integer 16-pixel YCbCr kernel, call-free rounding
+- skip notes name the validators generically
+- exact transpose / mirror / rotate / crop on a coefficient record ([#21](https://github.com/OxideAV/oxideav-mjpeg/pull/21))
+- t81_roundtrip samples arithmetic coding, DAC conditioning, marker orders and worker counts
+- row-slice 4:4:4 / replicated RGB conversion, ConvertOptions::threads, mask-driven progressive refinement; full_size bench group
+- exact integer RGB conversion, zig-zag 16-bit blocks with non-zero masks, monomorphised Huffman sinks, EncodeOptions::threads
+- arithmetic entropy coding (SOF9/SOF10) + DAC conditioning + marker order option ([#21](https://github.com/OxideAV/oxideav-mjpeg/pull/21))
+- metadata_embed + t81_roundtrip oracles follow COM carriage and Auto CMYK signalling
+
 ### Added
 
 - `stream`: a streaming, bounded-memory, integer-only decoder core written against `core` alone (no `std`, no allocation, no floating point, no `unsafe`). The file is pulled once, front to back, through a `ByteSource` (`&[u8]`, `ReadSource` over `std::io::Read`, or your own); the picture is reduced by 1, 2, 4 or 8 in the transform domain while it is decoded (`Scale`, `Scale::for_target`); bands of 8-bit Y, Cb, Cr in 4:2:0 (one MCU row at a time) leave through a callback that can stop the decode (`Band`, `Flow`, `Outcome`); and everything whose size depends on the picture lives in one caller-provided work buffer whose exact size `memory_needed(&Header, &Options)` states beforehand. `Decoder::read_header` reports size, process, sampling, restart interval and the Exif orientation (reported, not applied). Decodes 8-bit Huffman baseline, extended sequential and progressive frames (spectral selection and successive approximation), 1 or 3 components, restart intervals, any scan layout, every sampling that reduces to 4:2:0 chroma; everything else is `Error::Unsupported`. A sequential frame in one scan needs one MCU row of reduced output (96 000 bytes for 12 MP 4:2:0 at full size, 1 500 at 1/8); a progressive frame keeps only the coefficients the scale uses plus eight bytes of non-zero flags per block (12 MP 4:2:0: 11.3 MB at 1/2, 4.5 MB at 1/4, 0.57 MB at 1/8), and scans the scale does not need are passed over by marker search (at 1/8 no AC scan is entropy-decoded). `Options::dc_only()` (1/8 from DC alone; a progressive file is read no further than its first DC scan), `Options::with_preview_pass` (a progressive picture delivered once from DC, then complete, in one pass) and `Options::with_ac_refinement(false)` (no flags, AC refinement scans skipped: half the memory at 1/4 and several times faster, coarser picture). Inverse transforms at 8, 4, 2 and 1 points per axis in 32-bit fixed point: 11, 3, 0 and 0 multiplications per pass; on RISC-V without the `M` extension products are formed from shifts and additions.

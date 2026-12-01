@@ -164,18 +164,29 @@ fn main() {
             // How far the approximation is from the exact decode.
             let exact = luma(&jpeg, &Options::new(options.scale()));
             let approx = luma(&jpeg, &options);
-            print!(
-                "   luma PSNR {:.2} dB against the exact decode",
-                psnr(&exact, &approx)
-            );
+            if exact == approx {
+                print!("   identical to the exact decode");
+            } else {
+                print!(
+                    "   luma PSNR {:.2} dB against the exact decode",
+                    psnr(&exact, &approx)
+                );
+            }
         }
         if let Some(scale) = whole_scale {
-            let opts = DecodeOptions::new().with_scale(scale);
-            let whole_ms = best(repeats, || {
-                let img = decode_with(&jpeg, &opts).expect("whole decode");
-                checksum += img.planes[0].data[0] as u64;
-            });
-            print!("   {whole_ms:>10.1} {:>9.2}", whole_ms / megapixels);
+            let opts = DecodeOptions::new()
+                .with_scale(scale)
+                .with_max_pixels(None)
+                .with_max_bytes(None);
+            if decode_with(&jpeg, &opts).is_ok() {
+                let whole_ms = best(repeats, || {
+                    let img = decode_with(&jpeg, &opts).expect("whole decode");
+                    checksum += img.planes[0].data[0] as u64;
+                });
+                print!("   {whole_ms:>10.1} {:>9.2}", whole_ms / megapixels);
+            } else {
+                print!("   {:>10} {:>9}", "refused", "");
+            }
         }
         println!();
     }

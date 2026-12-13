@@ -217,7 +217,8 @@ sample for sample; the default decode is unchanged.
 `libjpeg_compatible()` preset) sets the three knobs to
 `AccurateInteger` / `Triangular` / `FixedPoint16`:
 
-```rust,ignore
+```rust,no_run
+let jpeg = std::fs::read("photo.jpg")?;
 let opts = oxideav_mjpeg::DecodeOptions::new().with_reference_compat(true);
 let rgb = oxideav_mjpeg::decode_rgb8_with(&jpeg, &opts)?;      // == djpeg -ppm
 let img = oxideav_mjpeg::decode_with(&jpeg, &opts)?;           // planes from the integer IDCT
@@ -655,11 +656,15 @@ use oxideav_mjpeg::t81::{
 # let (w, h) = (16u32, 8u32);
 # let a: Vec<u16> = vec![100; (w * h) as usize];
 # let b: Vec<u16> = vec![200; (w * h) as usize];
-let frame = JpegFrame { width: w as u16, height: h as u16, precision: 8,
-                        process: JpegProcess::Sequential, restart_interval: 0 };
+let frame = JpegFrame::new(w as u16, h as u16, 8, JpegProcess::Sequential, 0);
 fn comp(s: &[u16], w: u32, h: u32) -> JpegComponent<'_> {
-    JpegComponent { id: 1, samples: s, width: w as usize, height: h as usize,
-                    h: 1, v: 1, quant_id: 0, huff_id: 0 }
+    JpegComponent::default()
+        .with_id(1)
+        .with_samples(s)
+        .with_width(w as usize)
+        .with_height(h as usize)
+        .with_h(1)
+        .with_v(1)
 }
 // One table set shared by every strip: typical quantisers, optimal
 // Huffman tables from the statistics of all strips.

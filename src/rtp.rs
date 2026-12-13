@@ -7,7 +7,7 @@
 //! live in the frame/scan headers inside a small fixed-layout RTP/JPEG
 //! header (RFC 2435 §3.1). This module parses that header, reassembles
 //! the fragmented scan payload, and reconstructs the absent SOI / DQT /
-//! [DRI] / SOF0 / DHT / SOS / EOI marker segments so the resulting bytes
+//! \[DRI\] / SOF0 / DHT / SOS / EOI marker segments so the resulting bytes
 //! form a complete JPEG interchange stream the rest of this crate's
 //! decoder can consume directly.
 //!

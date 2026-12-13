@@ -1743,7 +1743,7 @@ fn write_component_scan(
 /// resolution) from four raw planar component buffers.
 ///
 /// This is the per-plane "back-end" entry point used by both the
-/// integrated [`MjpegEncoder`](crate::registry::MjpegEncoder) and the
+/// integrated [`MjpegEncoder`] and the
 /// packed-CMYK [`encode_jpeg_cmyk`] convenience wrapper. Most callers
 /// should reach for `encode_jpeg_cmyk` instead, which accepts the same
 /// `[C, M, Y, K]`-packed buffer the decoder produces.

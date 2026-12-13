@@ -26,7 +26,7 @@
 //!   positives from compressed entropy data that happens to contain
 //!   a literal `0xFF 0xD8` byte sequence.
 //! - Maintains a lazy `(pts, byte_offset)` seek index. Every Nth
-//!   frame (N = [`SEEK_INDEX_INTERVAL`]) gets a waypoint pushed; the
+//!   frame (N = `SEEK_INDEX_INTERVAL`) gets a waypoint pushed; the
 //!   first frame always lands one, so backward seeks have an anchor.
 //! - Implements [`Demuxer::seek_to`] via binary search on the lazy
 //!   index + linear scan forward to the exact target frame. If the

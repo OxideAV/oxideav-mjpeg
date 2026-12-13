@@ -43,7 +43,7 @@
 //! planar YCbCr layouts through [`ConvertOptions`], among them triangular
 //! chroma upsampling (¾ / ¼ interpolation for the 2:1, 1:2 and 2 × 2
 //! ratios) and the 16-bit fixed-point YCbCr kernel
-//! ([`ycbcr_to_rgb8_fixed16`]); both are what `djpeg` applies by default.
+//! (`ycbcr_to_rgb8_fixed16`); both are what `djpeg` applies by default.
 
 use crate::image::{
     ChromaUpsampling, ConvertOptions, JpegImage, MjpegPixelFormat as F, PackedLayout, YcbcrKernel,

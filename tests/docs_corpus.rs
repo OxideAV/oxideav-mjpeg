@@ -1,3 +1,6 @@
+//! Run with `cargo test --test docs_corpus -- --ignored` after staging
+//! the separate `docs/image/jpeg/fixtures` corpus. Missing inputs fail the run.
+//!
 #![cfg(feature = "registry")]
 //! Integration tests against the docs/image/jpeg/ fixture corpus.
 //!
@@ -24,11 +27,6 @@
 //!   introduces tiny deltas; floors are set ~0.5–2 dB and ~1–2 pp
 //!   below the observed value so the asserts don't flap on normal
 //!   floating-point jitter but a real regression trips them.
-//! * `Tier::ReportOnly` — log stats; do NOT fail. Retained for new
-//!   fixtures that haven't earned a baseline yet.
-//! * `Tier::Ignored` — variants the decoder explicitly does not
-//!   support (none currently — SOF9 was promoted to `Exact` once the
-//!   Q-coder entropy path landed).
 //!
 //! Color-space convention:
 //! * 1-component JPEGs decode to `Gray8` / `Gray12Le` and are compared
@@ -500,6 +498,7 @@ fn compare_per_channel(got: &Decoded, want: &Pnm) -> Vec<ChannelStats> {
 
     let bps = got.bytes_per_sample;
     let n_samples = (got.width as usize) * (got.height as usize) * chans;
+    assert!(n_samples > 0, "empty image");
     assert_eq!(
         got.data.len(),
         n_samples * bps,
@@ -545,8 +544,6 @@ fn compare_per_channel(got: &Decoded, want: &Pnm) -> Vec<ChannelStats> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // Ignored exists for forward-flexibility; some
-// corpus runs may not currently use it.
 enum Tier {
     /// Bit-exact match required: every sample on every channel must
     /// equal the reference. Currently used by lossless / arithmetic /
@@ -559,12 +556,6 @@ enum Tier {
     /// (worse IDCT rounding, sloppier YCbCr→RGB) fails CI instead of
     /// silently degrading the corpus.
     PsnrFloor { db: f64, exact_pct: f64 },
-    /// Decode is permitted to diverge (lossy JPEG); we log per-channel
-    /// stats but do not gate CI on them. Kept for new fixtures that
-    /// haven't earned a baseline yet.
-    ReportOnly,
-    /// Variant the decoder cannot handle yet; logged but not asserted.
-    Ignored,
 }
 
 struct CorpusCase {
@@ -582,26 +573,16 @@ struct CorpusCase {
 fn evaluate(case: &CorpusCase) {
     let dir = fixture_dir(case.name);
     let jpg_path = dir.join("input.jpg");
-    let ppm_path = if dir.join("expected.ppm").exists() {
-        dir.join("expected.ppm")
-    } else {
-        dir.join("expected.pgm")
-    };
-
-    let jpg = match fs::read(&jpg_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("skip {}: missing {} ({e})", case.name, jpg_path.display());
-            return;
-        }
-    };
-    let pnm_bytes = match fs::read(&ppm_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("skip {}: missing {} ({e})", case.name, ppm_path.display());
-            return;
-        }
-    };
+    let ppm_path = dir.join(match case.name {
+        "arithmetic-coded"
+        | "baseline-grayscale-32x32"
+        | "extended-sequential-12bit"
+        | "lossless-1986-mode"
+        | "tiny-baseline-1x1" => "expected.pgm",
+        _ => "expected.ppm",
+    });
+    let jpg = fs::read(&jpg_path).unwrap_or_else(|e| panic!("{}: {e}", jpg_path.display()));
+    let pnm_bytes = fs::read(&ppm_path).unwrap_or_else(|e| panic!("{}: {e}", ppm_path.display()));
 
     let want = parse_pnm(&pnm_bytes);
     eprintln!(
@@ -621,20 +602,8 @@ fn evaluate(case: &CorpusCase) {
     params.height = Some(want.height);
     let mut dec = oxideav_mjpeg::decoder::make_decoder(&params).expect("make_decoder");
     let pkt = Packet::new(0, TimeBase::new(1, 1), jpg);
-    if let Err(e) = dec.send_packet(&pkt) {
-        // Both tiers swallow decode errors — ReportOnly so we don't gate
-        // CI on lossy variants regressing, Ignored because the variant
-        // is documented-unsupported. The error itself is the report.
-        eprintln!("  send_packet ERROR: {e:?}");
-        return;
-    }
-    let frame = match dec.receive_frame() {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("  receive_frame ERROR: {e:?}");
-            return;
-        }
-    };
+    dec.send_packet(&pkt).expect("fixture send_packet");
+    let frame = dec.receive_frame().expect("fixture receive_frame");
     let Frame::Video(vf) = frame else {
         panic!("{}: expected Frame::Video", case.name);
     };
@@ -684,9 +653,6 @@ fn evaluate(case: &CorpusCase) {
         got.pix_fmt,
     );
 
-    // Tier gating. ReportOnly / Ignored are silent here; Exact and
-    // PsnrFloor assert the recorded floor so a regression fails CI
-    // instead of silently degrading the corpus baseline.
     match case.tier {
         Tier::Exact => {
             assert_eq!(
@@ -720,7 +686,6 @@ fn evaluate(case: &CorpusCase) {
                 total.max_abs,
             );
         }
-        Tier::ReportOnly | Tier::Ignored => {}
     }
 }
 
@@ -780,6 +745,7 @@ fn infer_pix_fmt(vf: &oxideav_core::VideoFrame, w: usize, h: usize) -> PixelForm
 //     would silently degrade entropy or sample reconstruction.
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_tiny_baseline_1x1() {
     // 1x1 grayscale baseline — degenerate single-pixel case. Bit-exact.
     evaluate(&CorpusCase {
@@ -790,6 +756,7 @@ fn corpus_tiny_baseline_1x1() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_baseline_grayscale_32x32() {
     // Grayscale baseline (single component, no chroma upsample / colour
     // conversion). Bit-exact roundtrip against the corpus reference PGM.
@@ -801,6 +768,7 @@ fn corpus_baseline_grayscale_32x32() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_lossless_1986_mode() {
     // SOF3 grayscale predictor=1 — truly lossless; bit-exact at maxval=255.
     evaluate(&CorpusCase {
@@ -811,6 +779,7 @@ fn corpus_lossless_1986_mode() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_arithmetic_coded() {
     // SOF9 — extended sequential arithmetic. Decoded via the Q-coder
     // entropy path (T.81 Annex D + F.2.4). Bit-exact against the
@@ -824,6 +793,7 @@ fn corpus_arithmetic_coded() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_baseline_yuv411_32x32() {
     // 4:1:1 chroma subsampling: luma h_factor=4, v_factor=1. Decoder
     // emits the chroma planes at 1/4 horizontal resolution as
@@ -846,6 +816,7 @@ fn corpus_baseline_yuv411_32x32() {
 //     rounding, sloppier YCbCr→RGB) trips the assert.
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_baseline_rgb_32x32() {
     // Adobe APP14 transform=0; component IDs R/G/B. Decoder now tags
     // the frame as packed `Rgb24` (single plane, stride = width * 3).
@@ -861,6 +832,7 @@ fn corpus_baseline_rgb_32x32() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_baseline_yuv422_32x32() {
     // Observed 2026-05-26: PSNR 52.00 dB, exact 81.97%.
     evaluate(&CorpusCase {
@@ -874,6 +846,7 @@ fn corpus_baseline_yuv422_32x32() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_baseline_yuv420_128x128_q75() {
     // Observed 2026-05-26: PSNR 55.49 dB, exact 91.25%.
     evaluate(&CorpusCase {
@@ -887,6 +860,7 @@ fn corpus_baseline_yuv420_128x128_q75() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_baseline_q1_low_quality() {
     // q=1 — extreme quantization, near-flat image so the lossy chain
     // collapses to a single colour and exact% is very high.
@@ -902,6 +876,7 @@ fn corpus_baseline_q1_low_quality() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_baseline_q100_no_loss() {
     // q=100 — all-ones DQT. Highest possible PSNR; near-bit-exact (the
     // only loss is the YCbCr↔RGB rounding, since the ground truth was
@@ -918,6 +893,7 @@ fn corpus_baseline_q100_no_loss() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_progressive_yuv420_128x128() {
     // SOF2 progressive (spectral selection + successive approximation
     // on the producer side). Decoded via the multi-scan coefficient
@@ -933,6 +909,7 @@ fn corpus_progressive_yuv420_128x128() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_multi_scan_non_interleaved() {
     // SOF0 with one SOS per component (non-interleaved sequential).
     // Routes through the shared coefficient accumulator.
@@ -948,6 +925,7 @@ fn corpus_multi_scan_non_interleaved() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_extended_sequential_12bit() {
     // SOF1 P=12 grayscale. Decoder produces Gray12Le; ground truth is
     // PGM with maxval=4095 and 16-bit-BE samples.
@@ -963,6 +941,7 @@ fn corpus_extended_sequential_12bit() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_with_restart_interval_8() {
     // DRI + RST0..RST7 every 8 MCUs. Observed 2026-05-26: PSNR 55.49 dB,
     // exact 91.25%.
@@ -977,6 +956,7 @@ fn corpus_with_restart_interval_8() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_with_icc_profile_embedded() {
     // APP2 ICC_PROFILE — decoder ignores APPn segments. Observed
     // 2026-05-26: PSNR 55.49 dB, exact 91.25%.
@@ -991,6 +971,7 @@ fn corpus_with_icc_profile_embedded() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/image/jpeg/fixtures checkout"]
 fn corpus_without_jfif_marker() {
     // SOI directly followed by other segments (no APP0 JFIF). YUV 4:2:0
     // 32x32 fixture; observed 2026-05-26: PSNR 55.07 dB, exact 90.33%.

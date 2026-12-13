@@ -3,13 +3,13 @@
 //! The default path produces a standalone baseline JPEG per video frame:
 //! SOI, JFIF APP0, DQT, SOF0, DHT (Annex K tables), SOS, entropy scan, EOI.
 //! Handles 4:2:0 / 4:2:2 / 4:4:4 YUV planar input. Restart markers
-//! (DRI + `RSTn`) are emitted when [`MjpegEncoder::set_restart_interval`]
+//! (DRI + `RSTn`) are emitted when `MjpegEncoder::set_restart_interval`
 //! (or [`encode_jpeg_with_opts`]) is called with a non-zero MCU count;
 //! by default the encoder matches the historical behaviour and emits
 //! none.
 //!
 //! Progressive (SOF2) emission is available via
-//! [`MjpegEncoder::set_progressive`] (or [`encode_jpeg_progressive`]). The
+//! `MjpegEncoder::set_progressive` (or [`encode_jpeg_progressive`]). The
 //! spectral-selection decomposition used here is:
 //!   1. Interleaved DC-first scan (`Ss=0, Se=0, Ah=0, Al=0`) covering every
 //!      component.
@@ -1743,7 +1743,7 @@ fn write_component_scan(
 /// resolution) from four raw planar component buffers.
 ///
 /// This is the per-plane "back-end" entry point used by both the
-/// integrated [`MjpegEncoder`] and the
+/// integrated `MjpegEncoder` and the
 /// packed-CMYK [`encode_jpeg_cmyk`] convenience wrapper. Most callers
 /// should reach for `encode_jpeg_cmyk` instead, which accepts the same
 /// `[C, M, Y, K]`-packed buffer the decoder produces.

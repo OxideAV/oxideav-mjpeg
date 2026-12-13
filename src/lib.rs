@@ -170,15 +170,24 @@
 //!
 //! ## Standalone vs registry-integrated
 //!
-//! The crate's default `registry` Cargo feature pulls in `oxideav-core`
-//! and exposes the `Decoder` / `Encoder` trait surface, the JPEG-still
-//! container, and the [`registry::register`] / [`registry::register_codecs`]
-//! / [`registry::register_containers`] entry points, plus the
-//! `From<JpegImage> for VideoFrame` / pixel-format / colour-signal
-//! conversions. Disable the feature (`default-features = false`) for an
-//! oxideav-core-free build that still exposes the whole still-image API
-//! above plus the crate-local [`MjpegFrame`] / [`MjpegPlane`] /
-//! [`MjpegPixelFormat`] / [`MjpegError`] types built only on `std`.
+#![cfg_attr(
+    feature = "registry",
+    doc = r#"
+The crate's default `registry` Cargo feature pulls in `oxideav-core`
+and exposes the `Decoder` / `Encoder` trait surface, the JPEG-still
+container, and the [`registry::register`] / [`registry::register_codecs`]
+/ [`registry::register_containers`] entry points, plus the
+`From<JpegImage> for VideoFrame` / pixel-format / colour-signal
+conversions. Disable the feature (`default-features = false`) for an
+oxideav-core-free build that still exposes the whole still-image API
+above plus the crate-local [`MjpegFrame`] / [`MjpegPlane`] /
+[`MjpegPixelFormat`] / [`MjpegError`] types built only on `std`.
+"#
+)]
+#![cfg_attr(
+    not(feature = "registry"),
+    doc = "Enable `registry` for JPEG containers, codec factories and frame conversion. The standalone build exposes the still-image API and the crate-local [`MjpegFrame`], [`MjpegPlane`], [`MjpegPixelFormat`] and [`MjpegError`] types."
+)]
 
 #[cfg(not(target_os = "none"))]
 mod api;

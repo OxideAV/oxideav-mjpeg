@@ -18,9 +18,7 @@
 //!   `stride × rows`, chroma half the luma size.
 
 use libfuzzer_sys::fuzz_target;
-use oxideav_mjpeg::stream::{
-    ByteSource, Decoder, Error, Flow, Options, Scale, memory_needed,
-};
+use oxideav_mjpeg::stream::{ByteSource, Decoder, Error, Flow, Options, Scale, memory_needed};
 
 /// Work buffers above this are not allocated: the header alone decides
 /// their size, and zeroing tens of megabytes per run only slows the
@@ -58,7 +56,11 @@ fuzz_target!(|data: &[u8]| {
             .with_ac_refinement(a & 16 == 0)
     };
     let chunk = [1usize, 3, 64, 512, 4096, 70_000, 7, 511][(a >> 5) as usize];
-    let stop_after = if b & 0x80 != 0 { (b & 0x7F) as u32 } else { u32::MAX };
+    let stop_after = if b & 0x80 != 0 {
+        (b & 0x7F) as u32
+    } else {
+        u32::MAX
+    };
 
     let mut dec = Decoder::new(Chunked { data: jpeg, chunk });
     let Ok(header) = dec.read_header() else {
@@ -101,7 +103,11 @@ fuzz_target!(|data: &[u8]| {
         }
         next_row += band.rows;
         bands += 1;
-        if bands >= stop_after { Flow::Stop } else { Flow::Continue }
+        if bands >= stop_after {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        }
     });
 
     // One byte fewer is refused up front.

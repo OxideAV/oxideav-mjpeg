@@ -33,12 +33,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
-name = "dlsym"
-version = "0.0.2"
+name = "dldota"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "652359da831bdf58d1e2ef75ffe39e59f96f6f8fc8243550317b58519f0481af"
+checksum = "eca1031a5c500ed12e014c12615b92d2400a526629ab6f430f310dba27abdc37"
+
+[[package]]
+name = "dlsym"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "99b0222937afb45a2805ce59a5e96f664db259a42e5bef5ba5dd4bbee8b59d48"
 dependencies = [
- "libc",
+ "dldota",
+ "oscall",
  "windows-sys",
 ]
 
@@ -99,6 +106,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
+name = "oscall"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee0651cb5450aa6eb95975f435c7d046e88456a3dbfacb3d4d1ee14d38dc85a4"
+
+[[package]]
 name = "oxideav-core"
 version = "0.1.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -111,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "oxideav-mjpeg"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "oxideav-core",
 ]

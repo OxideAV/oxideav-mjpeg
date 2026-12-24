@@ -52,7 +52,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(oxideav_mjpeg_acc32)'] }
 # the test skips silently when it isn't installed. Mirrors the fuzz
 # harness setup in
 # `fuzz/Cargo.toml`.
-dlsym = "0.0.2"
+dlsym = "0.2.1"
 
 # Round 209 (depth-mode benchmarks): Criterion drives the `codec`
 # bench harness that measures the baseline encode / decode,

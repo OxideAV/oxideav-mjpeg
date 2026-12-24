@@ -198,14 +198,14 @@ fuzz_target!(|data: &[u8]| {
     let px_bytes = ncomp * out_bps;
     for j in 0..height {
         for i in 0..width {
-            for c in 0..ncomp {
+            for (c, plane) in expected.iter().enumerate().take(ncomp) {
                 let base = j * ostride + i * px_bytes + c * out_bps;
                 let got = if out_bps == 1 {
                     out[base] as u16
                 } else {
                     (out[base] as u16) | ((out[base + 1] as u16) << 8)
                 };
-                let want = expected[c][j * width + i];
+                let want = plane[j * width + i];
                 assert_eq!(
                     got, want,
                     "lossless mismatch at ({i},{j}) comp {c} \

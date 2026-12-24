@@ -15,7 +15,7 @@ oxideav-core = "0.1"
 # `dlopen`s the system-installed shared library at startup and drives it
 # as a black-box oracle (nothing is linked at build time). Harnesses
 # skip silently when libturbojpeg isn't installed (see fuzz/src/lib.rs).
-dlsym = "0.0.2"
+dlsym = "0.2.1"
 
 [dependencies.oxideav-mjpeg]
 path = ".."

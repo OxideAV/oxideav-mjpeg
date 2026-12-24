@@ -149,9 +149,7 @@ fuzz_target!(|data: &[u8]| {
         } else {
             2 + data[2] % 15
         }
-    } else if nf == 4 {
-        8
-    } else if data[2] & 1 == 0 {
+    } else if nf == 4 || data[2] & 1 == 0 {
         8
     } else {
         12

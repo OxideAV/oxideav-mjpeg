@@ -249,7 +249,7 @@ pub use image::{
 pub use t81::{
     ArithConditioning, ColorSignalling, EncodeOptions, EncodedJpeg, EntropyCoding, HuffSpec,
     HuffStats, HuffmanTables, JpegComponent, JpegFrame, JpegProcess, JpegTableSet, MarkerOrder,
-    Quantisation,
+    Quantisation, ScanScript, ScanSpec, StreamLayout,
 };
 
 // Coefficient-level access (#21): read / render / write the quantised

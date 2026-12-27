@@ -66,7 +66,10 @@ use crate::jpeg::dct::fdct8x8;
 use crate::jpeg::inspect::ChromaSubsampling;
 use crate::jpeg::markers;
 use crate::jpeg::zigzag::ZIGZAG;
+
+mod progressive;
 pub use crate::metadata::JfifPolicy;
+pub use progressive::{ScanScript, ScanSpec, StreamLayout};
 
 // ---------------------------------------------------------------------------
 // Annex K.1 quantisation tables (natural row-major order).
@@ -603,12 +606,7 @@ impl JpegTableSet {
             &self.ac[th]
         };
         if let Some(h) = slot {
-            let len = 2 + h.dht_len();
-            out.extend_from_slice(&[0xFF, markers::DHT]);
-            out.extend_from_slice(&(len as u16).to_be_bytes());
-            out.push((class << 4) | th as u8);
-            out.extend_from_slice(&h.bits);
-            out.extend_from_slice(&h.vals);
+            write_huffman_spec(out, class, th, h);
         }
     }
 
@@ -621,6 +619,17 @@ impl JpegTableSet {
         out.extend_from_slice(&[0xFF, markers::EOI]);
         out
     }
+}
+
+/// One DHT segment (B.2.4.2) defining `spec` as table class `class`,
+/// destination `th`.
+fn write_huffman_spec(out: &mut Vec<u8>, class: u8, th: usize, spec: &HuffSpec) {
+    let len = 2 + spec.dht_len();
+    out.extend_from_slice(&[0xFF, markers::DHT]);
+    out.extend_from_slice(&(len as u16).to_be_bytes());
+    out.push((class << 4) | th as u8);
+    out.extend_from_slice(&spec.bits);
+    out.extend_from_slice(&spec.vals);
 }
 
 // ---------------------------------------------------------------------------
@@ -1152,6 +1161,9 @@ trait SymbolSink {
     fn ac(&mut self, table: u8, symbol: u8, extra: u32, nbits: u32);
     /// End the restart interval with `RSTm`.
     fn restart(&mut self, m: u8);
+    /// `n` bits that follow no code of their own (G.1.2: DC refinement
+    /// bits, correction bits).
+    fn bits(&mut self, value: u32, n: u32);
 }
 
 /// K.2 statistics gathering.
@@ -1172,6 +1184,8 @@ impl SymbolSink for CountSink<'_> {
     }
 
     fn restart(&mut self, _m: u8) {}
+
+    fn bits(&mut self, _value: u32, _n: u32) {}
 }
 
 /// A table without any code: what an undefined destination looks like
@@ -1277,6 +1291,18 @@ impl SymbolSink for EmitSink<'_> {
         self.writer.restart(m);
         self.acc = self.writer.acc;
         self.nbits = self.writer.nbits;
+    }
+
+    #[inline(always)]
+    fn bits(&mut self, value: u32, n: u32) {
+        self.acc = (self.acc << n) | value as u64;
+        self.nbits += n;
+        if self.nbits >= 32 {
+            self.nbits -= 32;
+            let w = (self.acc >> self.nbits) as u32;
+            self.acc &= (1u64 << self.nbits) - 1;
+            self.writer.word(w);
+        }
     }
 }
 
@@ -1506,6 +1532,7 @@ fn write_sos(
     ss: u8,
     se: u8,
     ah_al: u8,
+    zero_unused: bool,
 ) {
     out.extend_from_slice(&[0xFF, markers::SOS]);
     let ls = 6 + 2 * comps.len();
@@ -1514,6 +1541,18 @@ fn write_sos(
     for c in comps {
         out.push(c.id);
         let ta = if dct { c.huff_id } else { 0 };
+        if zero_unused && dct {
+            // `Td` selects nothing in an AC scan or a DC refinement
+            // scan, `Ta` nothing in a DC scan.
+            let td = if ss == 0 && ah_al >> 4 == 0 {
+                c.huff_id
+            } else {
+                0
+            };
+            let ta = if se > 0 { c.huff_id } else { 0 };
+            out.push((td << 4) | ta);
+            continue;
+        }
         out.push((c.huff_id << 4) | ta);
     }
     out.extend_from_slice(&[ss, se, ah_al]);
@@ -2041,6 +2080,8 @@ struct ArithScan {
     enc: crate::jpeg::arith::ArithEncoder,
     dc: [crate::jpeg::arith::DcStats; 4],
     ac: [crate::jpeg::arith::AcStats; 4],
+    /// The statistics areas of AC refinement scans (Table G.2).
+    refine: [crate::jpeg::arith::AcRefineStats; 4],
     pred: Vec<crate::jpeg::arith::DcPredictor>,
     out: Vec<u8>,
     restarts: Restarts,
@@ -2054,6 +2095,7 @@ impl ArithScan {
             enc: ArithEncoder::new(),
             dc: std::array::from_fn(|_| Self::fresh_dc(cond)),
             ac: std::array::from_fn(|_| Self::fresh_ac(cond)),
+            refine: std::array::from_fn(|_| crate::jpeg::arith::AcRefineStats::new()),
             pred: vec![DcPredictor::new(); ncomp],
             out: Vec::new(),
             restarts: Restarts::new(ri),
@@ -2091,6 +2133,9 @@ impl ArithScan {
             for a in &mut self.ac {
                 *a = Self::fresh_ac(self.cond);
             }
+            for r in &mut self.refine {
+                *r = crate::jpeg::arith::AcRefineStats::new();
+            }
             for p in &mut self.pred {
                 *p = crate::jpeg::arith::DcPredictor::new();
             }
@@ -2100,12 +2145,37 @@ impl ArithScan {
 
     /// One block of component `ci` (table destination `dest`): the DC
     /// difference when `ss == 0`, then the zig-zag band `max(ss, 1)..=se`
-    /// when `se ≥ 1`.
-    fn block(&mut self, q: &[i16; 64], ci: usize, dest: usize, ss: usize, se: usize) -> Result<()> {
-        use crate::jpeg::arith::{encode_ac, encode_dc_diff};
+    /// when `se ≥ 1`. Under a scan script (`ah` / `al`, §G.1.3) the
+    /// levels pass through the §A.4 point transform, and a later scan
+    /// of a band codes its next bit: the DC bit at the fixed estimate,
+    /// the AC band by Figures G.10 / G.11.
+    #[allow(clippy::too_many_arguments)]
+    fn block(
+        &mut self,
+        q: &[i16; 64],
+        ci: usize,
+        dest: usize,
+        ss: usize,
+        se: usize,
+        ah: u8,
+        al: u8,
+    ) -> Result<()> {
+        use crate::jpeg::arith::{Context, encode_ac, encode_ac_refine, encode_dc_diff};
+        if ah != 0 {
+            if ss == 0 {
+                let mut fixed = Context { idx: 0, mps: 0 };
+                self.enc
+                    .code_bit(&mut fixed, (((q[0] as i32) >> al) & 1) as u8);
+            } else {
+                let zz: [i32; 64] = std::array::from_fn(|k| q[k] as i32);
+                encode_ac_refine(&mut self.enc, &mut self.refine[dest], &zz, ss, se, al);
+            }
+            return Ok(());
+        }
         if ss == 0 {
             let pr = &mut self.pred[ci];
-            let diff = q[0] as i32 - pr.pred;
+            let dc = (q[0] as i32) >> al;
+            let diff = dc - pr.pred;
             // Figure F.8 ends its magnitude categories at X15: `Sz =
             // |diff| − 1` must stay below 2^15.
             if diff.unsigned_abs() > 1 << 15 {
@@ -2114,11 +2184,15 @@ impl ArithScan {
                 )));
             }
             encode_dc_diff(&mut self.enc, &mut self.dc[dest], pr, diff);
-            pr.pred = q[0] as i32;
+            pr.pred = dc;
         }
         if se >= 1 {
             // (An AC level is 16 bits wide: its `Sz` is within X15.)
-            let zz: [i32; 64] = std::array::from_fn(|k| q[k] as i32);
+            let zz: [i32; 64] = if al == 0 {
+                std::array::from_fn(|k| q[k] as i32)
+            } else {
+                std::array::from_fn(|k| progressive::ac_point(q[k], al))
+            };
             encode_ac(&mut self.enc, &mut self.ac[dest], &zz, ss.max(1), se);
         }
         Ok(())
@@ -2143,6 +2217,7 @@ fn code_scan_arith(
 ) -> Result<Vec<u8>> {
     let mut scan = ArithScan::new(comps.len(), frame.restart_interval, frame.conditioning);
     let (ss, se) = (plan.ss as usize, plan.se as usize);
+    let (ah, al) = (plan.ah, plan.al);
     if plan.comps.len() > 1 {
         let mcus_x = (frame.width as usize).div_ceil(8 * geo.h_max);
         let mcus_y = (frame.height as usize).div_ceil(8 * geo.v_max);
@@ -2155,7 +2230,7 @@ fn code_scan_arith(
                         for h in 0..c.h as usize {
                             let q = &d.blocks
                                 [(my * c.v as usize + v) * d.bx_pad + mx * c.h as usize + h];
-                            scan.block(q, ci, c.huff_id as usize, ss, se)?;
+                            scan.block(q, ci, c.huff_id as usize, ss, se, ah, al)?;
                         }
                     }
                 }
@@ -2173,6 +2248,8 @@ fn code_scan_arith(
                     c.huff_id as usize,
                     ss,
                     se,
+                    ah,
+                    al,
                 )?;
             }
         }
@@ -2312,41 +2389,82 @@ struct ScanPlan {
     comps: Vec<usize>,
     ss: u8,
     se: u8,
+    /// Successive approximation bit positions (0 / 0 outside a script).
+    ah: u8,
+    al: u8,
+    /// A scan of a [`ScanScript`]: coded by the §G.1.2 / §G.1.3
+    /// procedures with point transform, refinement and end-of-band runs.
+    scripted: bool,
+    /// The Huffman tables of the scan come from its statistics, so they
+    /// carry the `EOBn` codes of the runs that occur (Table G.1).
+    eob_runs: bool,
+    /// Close an end-of-band run of a refinement scan once more than
+    /// this many correction bits are buffered for it (`usize::MAX`: the
+    /// run is limited by Table G.1 alone).
+    correction_limit: usize,
+}
+
+/// The scan structure of a frame beyond what [`JpegFrame`] carries.
+#[derive(Clone, Copy, Default)]
+struct ScanControl<'a> {
+    /// The scans of a progressive frame (`None`: the built-in spectral
+    /// selection, coded without end-of-band runs).
+    script: Option<&'a ScanScript>,
+    /// [`StreamLayout::LibjpegCompatible`].
+    compat: bool,
+    /// Fit and define the Huffman tables scan by scan.
+    per_scan: bool,
+    /// Scripted AC scans may use end-of-band runs.
+    eob_runs: bool,
 }
 
 /// The scans of a frame in emission order (G.1.1.1.1: the first scan of
 /// every component in a progressive frame is a DC scan; AC scans are
 /// non-interleaved).
-fn scan_plans(frame: &JpegFrame, comps: &[JpegComponent<'_>]) -> Vec<ScanPlan> {
+fn scan_plans(
+    frame: &JpegFrame,
+    comps: &[JpegComponent<'_>],
+    ctl: &ScanControl<'_>,
+) -> Vec<ScanPlan> {
     let all: Vec<usize> = (0..comps.len()).collect();
+    let plain = |comps: Vec<usize>, ss: u8, se: u8| ScanPlan {
+        comps,
+        ss,
+        se,
+        ah: 0,
+        al: 0,
+        scripted: false,
+        eob_runs: false,
+        correction_limit: usize::MAX,
+    };
     match frame.process {
-        JpegProcess::Sequential => vec![ScanPlan {
-            comps: all,
-            ss: 0,
-            se: 63,
-        }],
-        JpegProcess::Lossless { predictor, .. } => vec![ScanPlan {
-            comps: all,
-            ss: predictor,
-            se: 0,
-        }],
+        JpegProcess::Sequential => vec![plain(all, 0, 63)],
+        JpegProcess::Lossless { predictor, .. } => vec![plain(all, predictor, 0)],
         JpegProcess::Progressive => {
-            let mut plans = vec![ScanPlan {
-                comps: all,
-                ss: 0,
-                se: 0,
-            }];
+            if let Some(script) = ctl.script {
+                return script
+                    .scans
+                    .iter()
+                    .map(|s| ScanPlan {
+                        comps: s.components.iter().map(|&c| c as usize).collect(),
+                        ss: s.ss,
+                        se: s.se,
+                        ah: s.ah,
+                        al: s.al,
+                        scripted: true,
+                        eob_runs: ctl.eob_runs,
+                        correction_limit: if ctl.compat {
+                            progressive::COMPAT_CORRECTION_LIMIT
+                        } else {
+                            usize::MAX
+                        },
+                    })
+                    .collect();
+            }
+            let mut plans = vec![plain(all, 0, 0)];
             for ci in 0..comps.len() {
-                plans.push(ScanPlan {
-                    comps: vec![ci],
-                    ss: 1,
-                    se: 5,
-                });
-                plans.push(ScanPlan {
-                    comps: vec![ci],
-                    ss: 6,
-                    se: 63,
-                });
+                plans.push(plain(vec![ci], 1, 5));
+                plans.push(plain(vec![ci], 6, 63));
             }
             plans
         }
@@ -2372,12 +2490,20 @@ fn code_scan(
             match sink {
                 Sink::Count { dc, ac } => {
                     let mut s = CountSink { dc, ac };
-                    code_dct_scan(frame, comps, geo, dct, plan, &mut s);
+                    if plan.scripted {
+                        progressive::code_scripted_scan(frame, comps, geo, dct, plan, &mut s);
+                    } else {
+                        code_dct_scan(frame, comps, geo, dct, plan, &mut s);
+                    }
                     Ok(())
                 }
                 Sink::Emit { writer, tables } => {
                     let mut s = EmitSink::new(writer, tables);
-                    code_dct_scan(frame, comps, geo, dct, plan, &mut s);
+                    if plan.scripted {
+                        progressive::code_scripted_scan(frame, comps, geo, dct, plan, &mut s);
+                    } else {
+                        code_dct_scan(frame, comps, geo, dct, plan, &mut s);
+                    }
                     s.sync();
                     s.check()
                 }
@@ -2418,7 +2544,7 @@ pub fn gather_stats(
         dc: dc_stats,
         ac: ac_stats,
     };
-    for plan in scan_plans(frame, comps) {
+    for plan in scan_plans(frame, comps, &ScanControl::default()) {
         code_scan(frame, comps, &geo, dct.as_deref(), &plan, &mut sink)?;
     }
     Ok(())
@@ -2474,6 +2600,7 @@ pub fn encode_frame_with_meta(
         &scan_tables,
         emit_tables,
         meta,
+        &ScanControl::default(),
     )
 }
 
@@ -2492,6 +2619,7 @@ fn encode_frame_opts(
     meta: &[u8],
     quantisation: Quantisation,
     threads: usize,
+    ctl: &ScanControl<'_>,
 ) -> Result<(Vec<u8>, JpegTableSet)> {
     let geo = validate(frame, comps)?;
     let dct = frame.process.is_dct();
@@ -2508,14 +2636,16 @@ fn encode_frame_opts(
         None
     };
     let mut t = tables.clone();
-    if optimise && frame.entropy == EntropyCoding::Huffman {
+    // (Tables fitted scan by scan are derived where they are written.)
+    let per_scan = ctl.per_scan && dct;
+    if optimise && frame.entropy == EntropyCoding::Huffman && !per_scan {
         let mut dc: [HuffStats; 4] = Default::default();
         let mut ac: [HuffStats; 4] = Default::default();
         let mut sink = Sink::Count {
             dc: &mut dc,
             ac: &mut ac,
         };
-        for plan in scan_plans(frame, comps) {
+        for plan in scan_plans(frame, comps, ctl) {
             code_scan(frame, comps, &geo, blocks.as_deref(), &plan, &mut sink)?;
         }
         for i in 0..4 {
@@ -2540,6 +2670,7 @@ fn encode_frame_opts(
         &scan_tables,
         emit_tables,
         meta,
+        ctl,
     )?;
     Ok((data, t))
 }
@@ -2586,6 +2717,15 @@ pub(crate) fn encode_coefficient_frame(
     meta: &Metadata,
 ) -> Result<Vec<u8>> {
     let (entropy, policy) = (opts.entropy, opts.jfif);
+    let nf = coefs.components.len();
+    let compat = opts.layout == StreamLayout::LibjpegCompatible;
+    // A luma + chroma frame: three components that are not flagged or
+    // named as R, G, B.
+    let ycbcr = nf == 3
+        && coefs.adobe_transform != Some(0)
+        && !coefs.components.iter().map(|c| c.id).eq(*b"RGB");
+    let setup = opts.scan_setup(nf, ycbcr, optimal, false)?;
+    let ctl = setup.ctl();
     let frame = JpegFrame::new(
         coefs.width,
         coefs.height,
@@ -2618,7 +2758,13 @@ pub(crate) fn encode_coefficient_frame(
                 h,
                 v,
                 quant_id: c.quant_id,
-                huff_id: if i == 0 { 0 } else { 1 },
+                huff_id: if let (true, Some(t)) = (compat, coefs.entropy_tables.get(i)) {
+                    t.0
+                } else if i == 0 {
+                    0
+                } else {
+                    1
+                },
             }
         })
         .collect();
@@ -2649,7 +2795,19 @@ pub(crate) fn encode_coefficient_frame(
         .collect();
     let mut tables = JpegTableSet::typical(50, coefs.precision, false, comps.len());
     tables.quant = coefs.quant_tables;
-    if optimal && entropy == EntropyCoding::Huffman {
+    for th in 2..4 {
+        // Destinations past the two of Annex K start from the chroma
+        // tables.
+        if comps.iter().any(|c| c.huff_id as usize == th) {
+            tables.dc[th] = tables.dc[1].clone().or_else(|| tables.dc[0].clone());
+            tables.ac[th] = tables.ac[1].clone().or_else(|| tables.ac[0].clone());
+        }
+    }
+    if comps.iter().any(|c| c.huff_id == 1) && tables.dc[1].is_none() {
+        tables.dc[1] = Some(HuffSpec::k4_dc_chrominance());
+        tables.ac[1] = Some(HuffSpec::k6_ac_chrominance());
+    }
+    if optimal && entropy == EntropyCoding::Huffman && !ctl.per_scan {
         let mut dc: [HuffStats; 4] = Default::default();
         let mut ac: [HuffStats; 4] = Default::default();
         {
@@ -2657,7 +2815,7 @@ pub(crate) fn encode_coefficient_frame(
                 dc: &mut dc,
                 ac: &mut ac,
             };
-            for plan in scan_plans(&frame, &comps) {
+            for plan in scan_plans(&frame, &comps, &ctl) {
                 code_scan(&frame, &comps, &geo, Some(&blocks), &plan, &mut sink)?;
             }
         }
@@ -2687,6 +2845,7 @@ pub(crate) fn encode_coefficient_frame(
         &scan_tables,
         true,
         &head,
+        &ctl,
     )?;
     if !meta.is_empty() || policy != JfifPolicy::Auto {
         data = crate::metadata::embed_metadata(&data, meta, policy)?;
@@ -2729,6 +2888,7 @@ fn emit_frame(
     scan_tables: &ScanTables,
     emit_tables: bool,
     meta: &[u8],
+    ctl: &ScanControl<'_>,
 ) -> Result<Vec<u8>> {
     let dct = frame.process.is_dct();
     // Marker order (B.2.4 / B.2.1 allow tables anywhere before the scan
@@ -2741,6 +2901,14 @@ fn emit_frame(
     // scan of each destination. `MarkerOrder` moves the frame header to
     // either end of the table segments.
     let order = frame.marker_order;
+    let arith = frame.entropy == EntropyCoding::Arithmetic;
+    // Tables fitted to each scan are (re)defined ahead of that scan.
+    let per_scan = ctl.per_scan && dct && !arith;
+    if per_scan && (!emit_tables || order == MarkerOrder::TablesBeforeFrame) {
+        return Err(Error::unsupported(
+            "JPEG encode: Huffman tables fitted scan by scan are defined ahead of each scan (not with an abbreviated stream or the tables-first marker order)",
+        ));
+    }
     let mut out = vec![0xFF, markers::SOI];
     out.extend_from_slice(meta);
     let write_dqt = |out: &mut Vec<u8>| {
@@ -2752,29 +2920,55 @@ fn emit_frame(
             }
         }
     };
-    let plans = scan_plans(frame, comps);
-    let mut emitted = [[false; 4]; 2];
-    // The DHT segments scan `plan` is the first to need.
-    let arith = frame.entropy == EntropyCoding::Arithmetic;
-    let mut write_dht = |out: &mut Vec<u8>, plan: &ScanPlan| {
-        if !emit_tables || arith {
-            return;
-        }
-        for class in [0u8, 1u8] {
-            let used = if class == 0 {
-                plan.ss == 0 || !dct
-            } else {
-                dct && plan.se > 0
-            };
-            if !used {
-                continue;
+    let plans = scan_plans(frame, comps, ctl);
+    let uses_dc = |plan: &ScanPlan| (plan.ss == 0 && plan.ah == 0) || !dct;
+    let uses_ac = |plan: &ScanPlan| dct && plan.se > 0;
+    // The (class, destination) pairs scan `plan` codes with, in the
+    // order their segments are written: by class in the native layout,
+    // by destination (in component order) in the compatible one.
+    let scan_dests = |plan: &ScanPlan| -> Vec<(u8, usize)> {
+        let mut v: Vec<(u8, usize)> = Vec::new();
+        let mut push = |class: u8, th: usize| {
+            if !v.contains(&(class, th)) {
+                v.push((class, th));
             }
+        };
+        if ctl.compat {
             for &ci in &plan.comps {
                 let th = comps[ci].huff_id as usize;
-                if !emitted[class as usize][th] {
-                    emitted[class as usize][th] = true;
-                    tables.write_huffman_table(out, class, th);
+                if uses_dc(plan) {
+                    push(0, th);
                 }
+                if uses_ac(plan) {
+                    push(1, th);
+                }
+            }
+        } else {
+            for class in [0u8, 1u8] {
+                let used = if class == 0 {
+                    uses_dc(plan)
+                } else {
+                    uses_ac(plan)
+                };
+                if used {
+                    for &ci in &plan.comps {
+                        push(class, comps[ci].huff_id as usize);
+                    }
+                }
+            }
+        }
+        v
+    };
+    let mut emitted = [[false; 4]; 2];
+    // The DHT segments scan `plan` is the first to need.
+    let mut write_dht = |out: &mut Vec<u8>, plan: &ScanPlan| {
+        if !emit_tables || arith || per_scan {
+            return;
+        }
+        for (class, th) in scan_dests(plan) {
+            if !emitted[class as usize][th] {
+                emitted[class as usize][th] = true;
+                tables.write_huffman_table(out, class, th);
             }
         }
     };
@@ -2782,7 +2976,7 @@ fn emit_frame(
     // the frame names, DC entries (`Tc = 0`, `Cs = L + 16 U`) then AC
     // ones (`Tc = 1`, `Cs = Kx`).
     let write_dac = |out: &mut Vec<u8>| {
-        if !arith || frame.conditioning == ArithConditioning::default() {
+        if !arith || ctl.compat || frame.conditioning == ArithConditioning::default() {
             return;
         }
         let mut dests: Vec<u8> = comps.iter().map(|c| c.huff_id).collect();
@@ -2808,6 +3002,30 @@ fn emit_frame(
             }
         }
     };
+    // The compatible layout states the conditioning of the statistics a
+    // scan codes with ahead of that scan, default or not.
+    let write_scan_dac = |out: &mut Vec<u8>, plan: &ScanPlan| {
+        if !arith || !ctl.compat || !emit_tables {
+            return;
+        }
+        let cond = frame.conditioning;
+        let mut body: Vec<u8> = Vec::new();
+        for (class, th) in scan_dests(plan) {
+            // An AC refinement scan has its own statistics area but is
+            // announced like any AC scan.
+            if class == 0 {
+                body.extend_from_slice(&[th as u8, cond.dc_lower | (cond.dc_upper << 4)]);
+            } else {
+                body.extend_from_slice(&[0x10 | th as u8, cond.ac_kx]);
+            }
+        }
+        if body.is_empty() {
+            return;
+        }
+        out.extend_from_slice(&[0xFF, markers::DAC]);
+        out.extend_from_slice(&((2 + body.len()) as u16).to_be_bytes());
+        out.extend_from_slice(&body);
+    };
     match order {
         MarkerOrder::QuantFrameHuffman => {
             write_dqt(&mut out);
@@ -2828,7 +3046,7 @@ fn emit_frame(
             write_dac(&mut out);
         }
     }
-    let ah_al = match frame.process {
+    let lossless_pt = match frame.process {
         JpegProcess::Lossless {
             point_transform, ..
         } => point_transform & 0x0F,
@@ -2836,11 +3054,61 @@ fn emit_frame(
     };
     for (si, plan) in plans.into_iter().enumerate() {
         let scan_comps: Vec<&JpegComponent<'_>> = plan.comps.iter().map(|&i| &comps[i]).collect();
-        write_dht(&mut out, &plan);
+        // Tables for this scan alone (K.2 over its own symbols).
+        let mut fitted: Option<ScanTables> = None;
+        if per_scan {
+            let dests = scan_dests(&plan);
+            if !dests.is_empty() {
+                let mut dc: [HuffStats; 4] = Default::default();
+                let mut ac: [HuffStats; 4] = Default::default();
+                {
+                    let mut sink = Sink::Count {
+                        dc: &mut dc,
+                        ac: &mut ac,
+                    };
+                    code_scan(frame, comps, geo, blocks, &plan, &mut sink)?;
+                }
+                let mut local = ScanTables {
+                    dc: [None, None, None, None],
+                    ac: [None, None, None, None],
+                };
+                for (class, th) in dests {
+                    let spec = if class == 0 {
+                        dc[th].to_spec()
+                    } else {
+                        ac[th].to_spec()
+                    };
+                    write_huffman_spec(&mut out, class, th, &spec);
+                    let codes = Some(HuffCodes::from_spec(&spec)?);
+                    if class == 0 {
+                        local.dc[th] = codes;
+                    } else {
+                        local.ac[th] = codes;
+                    }
+                }
+                fitted = Some(local);
+            }
+        } else {
+            write_dht(&mut out, &plan);
+        }
+        write_scan_dac(&mut out, &plan);
         if si == 0 && frame.restart_interval > 0 {
             write_dri(&mut out, frame.restart_interval);
         }
-        write_sos(&mut out, &scan_comps, dct, plan.ss, plan.se, ah_al);
+        let ah_al = if dct {
+            (plan.ah << 4) | plan.al
+        } else {
+            lossless_pt
+        };
+        write_sos(
+            &mut out,
+            &scan_comps,
+            dct,
+            plan.ss,
+            plan.se,
+            ah_al,
+            ctl.compat,
+        );
         if arith {
             let segment = match frame.process {
                 JpegProcess::Lossless {
@@ -2859,7 +3127,7 @@ fn emit_frame(
         {
             let mut sink = Sink::Emit {
                 writer: &mut writer,
-                tables: scan_tables,
+                tables: fitted.as_ref().unwrap_or(scan_tables),
             };
             code_scan(frame, comps, geo, blocks, &plan, &mut sink)?;
         }
@@ -2904,6 +3172,13 @@ pub enum HuffmanTables {
     /// Annex K.2 optimal tables derived from the frame's own symbol
     /// statistics (a counting pass precedes the emission pass).
     Optimal,
+    /// K.2 optimal tables fitted to each scan of a progressive frame
+    /// and defined ahead of that scan (the bands and bit planes of a
+    /// progression have very different statistics); the same as
+    /// [`HuffmanTables::Optimal`] for the single scan of the other
+    /// processes. Not available with `abbreviated` streams or
+    /// [`MarkerOrder::TablesBeforeFrame`].
+    PerScan,
 }
 
 /// How the colour space is signalled in the stream (marker segments +
@@ -3011,6 +3286,18 @@ pub struct EncodeOptions {
     /// byte-identical for every value. The registry encoder takes it
     /// from `Encoder::set_execution_context`.
     pub threads: usize,
+    /// The scans of a progressive frame (default `None`: one interleaved
+    /// DC scan, then per component the bands `1..=5` and `6..=63` at
+    /// full precision, each block's band closed by its own end-of-band
+    /// code). A [`ScanScript`] chooses the components, band and bit
+    /// positions of every scan — successive approximation included —
+    /// and, when the Huffman tables are fitted to the frame
+    /// ([`HuffmanTables::Optimal`] / [`HuffmanTables::PerScan`]), codes
+    /// end-of-band runs (Table G.1). Ignored by the other processes.
+    pub scans: Option<ScanScript>,
+    /// Placement of the entropy-table segments and scan-header
+    /// selectors (default [`StreamLayout::Native`]).
+    pub layout: StreamLayout,
 }
 
 /// Historical name of [`EncodeOptions`].
@@ -3037,6 +3324,28 @@ impl Default for EncodeOptions {
             entropy: EntropyCoding::Huffman,
             conditioning: ArithConditioning::default(),
             threads: 1,
+            scans: None,
+            layout: StreamLayout::Native,
+        }
+    }
+}
+
+/// The scan structure a set of options resolves to (the owner of what
+/// [`ScanControl`] borrows).
+struct ScanSetup {
+    script: Option<ScanScript>,
+    compat: bool,
+    per_scan: bool,
+    eob_runs: bool,
+}
+
+impl ScanSetup {
+    fn ctl(&self) -> ScanControl<'_> {
+        ScanControl {
+            script: self.script.as_ref(),
+            compat: self.compat,
+            per_scan: self.per_scan,
+            eob_runs: self.eob_runs,
         }
     }
 }
@@ -3191,6 +3500,60 @@ impl EncodeOptions {
             EntropyCoding::Huffman
         };
         self
+    }
+
+    /// Set the scan script of the progressive process
+    /// ([`EncodeOptions::scans`]).
+    #[must_use]
+    pub fn with_scans(mut self, scans: Option<ScanScript>) -> Self {
+        self.scans = scans;
+        self
+    }
+
+    /// Set the stream layout ([`EncodeOptions::layout`]).
+    #[must_use]
+    pub fn with_layout(mut self, layout: StreamLayout) -> Self {
+        self.layout = layout;
+        self
+    }
+
+    /// Resolve the scan structure for a frame of `nf` components:
+    /// `ycbcr` says the frame is luma + two chroma, `fitted` that the
+    /// Huffman tables come from the frame's statistics, `caller_tables`
+    /// that the caller supplies the table set.
+    fn scan_setup(
+        &self,
+        nf: usize,
+        ycbcr: bool,
+        fitted: bool,
+        caller_tables: bool,
+    ) -> Result<ScanSetup> {
+        let progressive = self.process == JpegProcess::Progressive;
+        let compat = self.layout == StreamLayout::LibjpegCompatible;
+        let script = if !progressive {
+            None
+        } else if let Some(s) = &self.scans {
+            s.validate(nf)?;
+            Some(s.clone())
+        } else if compat {
+            Some(if ycbcr && nf == 3 {
+                ScanScript::successive_ycbcr()
+            } else {
+                ScanScript::successive(nf)
+            })
+        } else {
+            None
+        };
+        let per_scan = progressive
+            && self.entropy == EntropyCoding::Huffman
+            && !caller_tables
+            && (compat || self.tables == HuffmanTables::PerScan);
+        Ok(ScanSetup {
+            script,
+            compat,
+            per_scan,
+            eob_runs: per_scan || (fitted && !caller_tables),
+        })
     }
 
     /// Set the placement of `DQT` / `DHT` relative to `SOFn`.
@@ -3349,6 +3712,7 @@ impl EncodeOptions {
         if !optimise {
             return Ok(t);
         }
+        let setup = self.scan_setup(comps.len(), self.is_ycbcr(comps.len()), true, false)?;
         let (_, t) = encode_frame_opts(
             frame,
             comps,
@@ -3359,8 +3723,15 @@ impl EncodeOptions {
             &[],
             self.quantisation,
             self.threads,
+            &setup.ctl(),
         )?;
         Ok(t)
+    }
+
+    /// Whether a frame of `nf` components is luma + two chroma under
+    /// these options.
+    fn is_ycbcr(&self, nf: usize) -> bool {
+        nf == 3 && self.signalling != ColorSignalling::Rgb
     }
 
     /// The typical table set for `frame`, and whether K.2 optimal tables
@@ -3370,7 +3741,7 @@ impl EncodeOptions {
         let lossless = !frame.process.is_dct();
         let t = JpegTableSet::typical(self.quality, frame.precision, lossless, comps.len());
         let need_optimal =
-            self.tables == HuffmanTables::Optimal || (!lossless && frame.precision > 8);
+            self.tables != HuffmanTables::Typical || (!lossless && frame.precision > 8);
         (t, need_optimal)
     }
 
@@ -3504,6 +3875,7 @@ impl EncodeOptions {
         let prep = self.prepare(width, height, planes)?;
         let comps = prep.comps();
         let (t, optimise) = self.base_tables(&prep.frame, &comps);
+        let setup = self.scan_setup(comps.len(), self.is_ycbcr(comps.len()), optimise, false)?;
         // One transform + quantisation pass serves both the statistics
         // and the emission.
         let (data, tables) = encode_frame_opts(
@@ -3516,6 +3888,7 @@ impl EncodeOptions {
             &prep.meta,
             self.quantisation,
             self.threads,
+            &setup.ctl(),
         )?;
         self.wrap(&prep, data, &tables)
     }
@@ -3538,9 +3911,11 @@ impl EncodeOptions {
     }
 
     fn finish(&self, prep: &Prepared<'_>, tables: &JpegTableSet) -> Result<EncodedJpeg> {
+        let comps = prep.comps();
+        let setup = self.scan_setup(comps.len(), self.is_ycbcr(comps.len()), false, true)?;
         let (data, _) = encode_frame_opts(
             &prep.frame,
-            &prep.comps(),
+            &comps,
             tables,
             false,
             true,
@@ -3548,6 +3923,7 @@ impl EncodeOptions {
             &prep.meta,
             self.quantisation,
             self.threads,
+            &setup.ctl(),
         )?;
         self.wrap(prep, data, tables)
     }

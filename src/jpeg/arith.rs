@@ -1451,6 +1451,67 @@ pub(crate) fn encode_ac(
     }
 }
 
+/// Encoder-side AC refinement of one block (§G.1.3.3, Figures G.10 /
+/// G.11, Table G.2) — mirror of [`decode_ac_refine`]. `vals` holds the
+/// full-precision levels in zigzag-index order; the scan adds bit `al`
+/// to the band `[ss, se]`.
+///
+/// `EOBx` is the index following the last coefficient that was non-zero
+/// at the previous precision (`al + 1`), `EOB` the same at this one
+/// (§G.1.3.2). The end-of-band decision is coded only from `EOBx` on; a
+/// coefficient with non-zero history codes its bit `al` (`SC`), one
+/// without codes whether it becomes non-zero (`S0`) and, if so, its
+/// sign at the fixed estimate.
+pub(crate) fn encode_ac_refine(
+    e: &mut ArithEncoder,
+    st: &mut AcRefineStats,
+    vals: &[i32; 64],
+    ss: usize,
+    se: usize,
+    al: u8,
+) {
+    let (mut eobx, mut eob) = (ss, ss);
+    for (k, v) in vals.iter().enumerate().take(se + 1).skip(ss) {
+        let m = v.unsigned_abs() >> al;
+        if m != 0 {
+            eob = k + 1;
+        }
+        if m >> 1 != 0 {
+            eobx = k + 1;
+        }
+    }
+    let mut k = ss;
+    loop {
+        if k >= eobx {
+            let se_bin = 3 * (k - 1);
+            if k >= eob {
+                e.code_bit(&mut st.bins[se_bin], 1);
+                return;
+            }
+            e.code_bit(&mut st.bins[se_bin], 0);
+        }
+        loop {
+            let m = vals[k].unsigned_abs() >> al;
+            if m >> 1 != 0 {
+                e.code_bit(&mut st.bins[3 * (k - 1) + 2], (m & 1) as u8);
+                break;
+            }
+            if m != 0 {
+                e.code_bit(&mut st.bins[3 * (k - 1) + 1], 1);
+                let mut sign_ctx = Context { idx: 0, mps: 0 };
+                e.code_bit(&mut sign_ctx, u8::from(vals[k] < 0));
+                break;
+            }
+            e.code_bit(&mut st.bins[3 * (k - 1) + 1], 0);
+            k += 1;
+        }
+        if k == se {
+            return;
+        }
+        k += 1;
+    }
+}
+
 /// Encode one DCT block (DC diff + AC zigzag) using the Q-coder, the DC /
 /// AC statistics areas of the component's table destinations and the
 /// component's prediction state — encoder mirror of

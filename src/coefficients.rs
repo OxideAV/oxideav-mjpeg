@@ -41,7 +41,7 @@
 use crate::error::{MjpegError as Error, Result};
 use crate::image::{DecodeOptions, JpegImage, Metadata};
 use crate::jpeg::inspect::SofKind;
-use crate::t81::{EncodeOptions, HuffmanTables};
+use crate::t81::{EncodeOptions, HuffmanTables, ScanScript, ScanSpec};
 
 /// One component of a [`JpegCoefficients`] record.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -113,6 +113,21 @@ pub struct JpegCoefficients {
     /// The ICC / Exif / XMP / `COM` metadata of the stream
     /// ([`crate::read_metadata`]).
     pub metadata: Metadata,
+    /// The scan headers of a progressive source, as a script over the
+    /// record's components (`None` for a sequential source or a record
+    /// built by hand). Informational, like `kind`: pass it to
+    /// [`EncodeOptions::with_scans`] to write the same progression (a
+    /// source whose scans stop short of full precision is refused
+    /// there).
+    pub scans: Option<ScanScript>,
+    /// Per component, the entropy-table destinations its scans selected
+    /// in the source: (`Td` of its first DC scan, `Ta` of its first AC
+    /// scan). Empty for a record built by hand. Informational:
+    /// [`encode_coefficients`] uses the `Td` values as the components'
+    /// destinations under [`StreamLayout::LibjpegCompatible`](crate::t81::StreamLayout::LibjpegCompatible)
+    /// and its own assignment (0 for the first component, 1 for the
+    /// others) otherwise.
+    pub entropy_tables: Vec<(u8, u8)>,
 }
 
 impl JpegCoefficients {
@@ -144,6 +159,13 @@ impl JpegCoefficients {
     #[must_use]
     pub fn with_adobe_transform(mut self, t: Option<u8>) -> Self {
         self.adobe_transform = t;
+        self
+    }
+
+    /// Set the per-component entropy-table destinations (`Td`, `Ta`).
+    #[must_use]
+    pub fn with_entropy_tables(mut self, tables: Vec<(u8, u8)>) -> Self {
+        self.entropy_tables = tables;
         self
     }
 
@@ -212,6 +234,8 @@ impl JpegCoefficients {
             adobe_transform: self.adobe_transform,
             jfif: self.jfif,
             metadata: self.metadata.clone(),
+            scans: self.scans.clone(),
+            entropy_tables: self.entropy_tables.clone(),
         }
     }
 
@@ -372,6 +396,11 @@ impl JpegCoefficients {
                 self.precision
             )));
         }
+        if self.entropy_tables.iter().any(|t| t.0 > 3 || t.1 > 3) {
+            return Err(Error::invalid(
+                "JPEG coefficients: entropy-table destination out of range (0..=3)",
+            ));
+        }
         if self.components.is_empty() || self.components.len() > 4 {
             return Err(Error::invalid(format!(
                 "JPEG coefficients: {} components (1..=4)",
@@ -455,7 +484,87 @@ pub fn read_coefficients_with(bytes: &[u8], opts: &DecodeOptions) -> Result<Jpeg
     let hdr = crate::api::header_flags(bytes)?;
     out.jfif = hdr.0;
     out.metadata = hdr.1;
+    note_scan_headers(bytes, &mut out);
     Ok(out)
+}
+
+/// Walk the marker segments of a stream that has already decoded and
+/// note what its scan headers chose: the entropy-table destinations of
+/// every component (`Td` of its first DC scan, `Ta` of its first AC
+/// scan) and, for a progressive frame, the scan script.
+fn note_scan_headers(bytes: &[u8], out: &mut JpegCoefficients) {
+    let progressive = matches!(
+        out.kind,
+        Some(SofKind::Progressive | SofKind::ProgressiveArith)
+    );
+    let nf = out.components.len();
+    let mut have = [[false; 2]; 4];
+    let mut tables = [(0u8, 0u8); 4];
+    let mut scans: Vec<ScanSpec> = Vec::new();
+    let mut i = 2usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let m = bytes[i + 1];
+        match m {
+            // Fill byte, stuffed zero, TEM, RSTm, SOI: no segment.
+            0xFF => {
+                i += 1;
+                continue;
+            }
+            0x00 | 0x01 | 0xD0..=0xD8 => {
+                i += 2;
+                continue;
+            }
+            0xD9 => break,
+            _ => {}
+        }
+        let Some(len) = bytes
+            .get(i + 2..i + 4)
+            .map(|l| u16::from_be_bytes([l[0], l[1]]) as usize)
+        else {
+            break;
+        };
+        let Some(seg) = bytes.get(i + 4..i + 2 + len.max(2)) else {
+            break;
+        };
+        if m == 0xDA && !seg.is_empty() {
+            let ns = seg[0] as usize;
+            if let (Some(sel), Some(tail)) =
+                (seg.get(1..1 + 2 * ns), seg.get(1 + 2 * ns..4 + 2 * ns))
+            {
+                let (ss, se, ah, al) = (tail[0], tail[1], tail[2] >> 4, tail[2] & 0x0F);
+                let mut comps = Vec::with_capacity(ns);
+                for pair in sel.as_chunks::<2>().0 {
+                    let Some(ci) = out.components.iter().position(|c| c.id == pair[0]) else {
+                        continue;
+                    };
+                    comps.push(ci as u8);
+                    if ci >= 4 {
+                        continue;
+                    }
+                    if ss == 0 && ah == 0 && !have[ci][0] {
+                        have[ci][0] = true;
+                        tables[ci].0 = (pair[1] >> 4) & 3;
+                    }
+                    if se > 0 && !have[ci][1] {
+                        have[ci][1] = true;
+                        tables[ci].1 = pair[1] & 3;
+                    }
+                }
+                scans.push(ScanSpec::new(&comps, ss, se, ah, al));
+            }
+        }
+        i += 2 + len.max(2);
+    }
+    if nf <= 4 {
+        out.entropy_tables = tables[..nf].to_vec();
+        if progressive {
+            out.scans = Some(ScanScript::new(scans));
+        }
+    }
 }
 
 /// Render a coefficient record to samples with this crate's
@@ -498,7 +607,7 @@ pub fn encode_coefficients(coefs: &JpegCoefficients, opts: &EncodeOptions) -> Re
     let jfif = coefs.adobe_transform.is_none()
         && (nf == 1 || nf == 3)
         && (coefs.jfif || coefs.kind.is_none());
-    let optimal = opts.tables == HuffmanTables::Optimal || coefs.precision > 8;
+    let optimal = opts.tables != HuffmanTables::Typical || coefs.precision > 8;
     let meta = coefs.metadata.with_overrides(&opts.metadata);
     crate::t81::encode_coefficient_frame(coefs, opts, optimal, jfif, &meta)
 }

@@ -92,7 +92,7 @@ the video path's `Eof` / `NeedMore`). Every public record is
 
 ```toml
 [dependencies]
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 oxideav-mjpeg = "0.1.16"          # `registry` feature on by default
 ```
 

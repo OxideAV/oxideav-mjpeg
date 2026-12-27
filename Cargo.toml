@@ -26,7 +26,7 @@ exclude = ["/tests", "/fuzz"]
 # `MjpegFrame` / `MjpegPlane` / `MjpegPixelFormat` / `MjpegError`
 # types and never references `oxideav-core`. The `registry` feature
 # needs the `ColorSignal` surface of 0.1.37+.
-oxideav-core = { version = "0.1", optional = true }
+oxideav-core = { version = "0.3", optional = true }
 
 [features]
 default = ["registry"]

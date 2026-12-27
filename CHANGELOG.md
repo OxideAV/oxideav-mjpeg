@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.19](https://github.com/OxideAV/oxideav-mjpeg/compare/v0.1.18...v0.1.19) - 2026-12-27
+
+### Other
+
+- Compatible layout: one entropy-table destination for R, G, B and the K of YCCK; lossless and transform files of the validators ([#21](https://github.com/OxideAV/oxideav-mjpeg/pull/21))
+- Scan scripts, stream layout and marker tolerance: registry keys, tests, bench, docs ([#21](https://github.com/OxideAV/oxideav-mjpeg/pull/21))
+- scan scripts with successive approximation, per-scan Huffman tables, libjpeg-compatible stream layout ([#21](https://github.com/OxideAV/oxideav-mjpeg/pull/21))
+
 ### Added
 
 - `ScanScript` / `ScanSpec` (`EncodeOptions::scans` / `with_scans`, registry encoder key `scans` = `spectral` / `successive` / `successive_ycbcr`): the scans of a progressive frame are chosen by the caller (#21) — components, zig-zag band and bit positions `Ah` / `Al` of each — and checked against T.81 §G.1.1.1 before anything is written (`ScanScript::validate`: DC apart from AC, one component per AC scan, DC first, each later scan of a coefficient adding exactly one bit, every coefficient brought to full precision). Successive approximation is coded under both entropy coders: point transform (§A.4), DC refinement bits, Huffman AC first scans with end-of-band runs (Table G.1, Figures G.3 – G.6), Huffman AC refinement with buffered correction bits (§G.1.2.3, Figures G.7 – G.9), arithmetic AC refinement (§G.1.3.3, Figures G.10 / G.11, Table G.2). Presets `ScanScript::spectral(n)`, `successive(n)`, `successive_ycbcr()`. Without a script the progressive process writes the streams it wrote before, byte for byte.

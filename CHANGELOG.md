@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.20](https://github.com/OxideAV/oxideav-mjpeg/compare/v0.1.19...v0.1.20) - 2026-12-27
+
+### Other
+
+- Require oxideav-core 0.3
+
 ## [0.1.19](https://github.com/OxideAV/oxideav-mjpeg/compare/v0.1.18...v0.1.19) - 2026-12-27
 
 ### Other

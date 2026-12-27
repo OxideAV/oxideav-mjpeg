@@ -319,3 +319,84 @@ fn marker_order_key_reorders_the_header_segments() {
     }
     assert!(make_encoder(&params(PixelFormat::Gray8, &[("marker_order", "sof_last")])).is_err());
 }
+
+/// `scans`, `layout` and `tables = per_scan` in the option bag (#21):
+/// the progressive scan script is sized for the frame's components, the
+/// stream layout follows, and the picture is the one the plain
+/// progressive encode gives.
+#[test]
+fn scan_script_and_layout_keys_shape_the_progression() {
+    use oxideav_mjpeg::{ScanScript, read_coefficients};
+    for (pix, frame, n) in [
+        (PixelFormat::Gray8, gray8(), 1usize),
+        (PixelFormat::Yuv420P, yuv420(), 3),
+    ] {
+        let (plain, _) = encode_one(&params(pix, &[("process", "progressive")]), &frame);
+        let want = decode_with(&[], &plain);
+        assert_eq!(
+            read_coefficients(&plain).unwrap().scans,
+            Some(ScanScript::spectral(n))
+        );
+        for (opts, script) in [
+            (vec![("scans", "successive")], ScanScript::successive(n)),
+            (
+                vec![("scans", "spectral"), ("tables", "per_scan")],
+                ScanScript::spectral(n),
+            ),
+            (
+                vec![
+                    ("scans", "successive"),
+                    ("tables", "optimal"),
+                    ("restart", "3"),
+                ],
+                ScanScript::successive(n),
+            ),
+            (
+                vec![("scans", "successive"), ("entropy", "arithmetic")],
+                ScanScript::successive(n),
+            ),
+            (
+                vec![("layout", "libjpeg")],
+                if n == 3 {
+                    ScanScript::successive_ycbcr()
+                } else {
+                    ScanScript::successive(n)
+                },
+            ),
+            (
+                vec![("layout", "libjpeg"), ("scans", "spectral")],
+                ScanScript::spectral(n),
+            ),
+        ] {
+            let mut all = vec![("process", "progressive")];
+            all.extend(opts.iter().copied());
+            let (data, _) = encode_one(&params(pix, &all), &frame);
+            let c = read_coefficients(&data).unwrap();
+            assert_eq!(c.scans, Some(script), "{opts:?}");
+            let got = decode_with(&[], &data);
+            for (a, b) in got.planes.iter().zip(&want.planes) {
+                assert!(a.data == b.data, "{opts:?}: samples");
+            }
+        }
+        // A sequential frame takes the layout and ignores the script.
+        let (seq, _) = encode_one(&params(pix, &[]), &frame);
+        let (lay, _) = encode_one(
+            &params(pix, &[("layout", "libjpeg"), ("scans", "successive")]),
+            &frame,
+        );
+        assert_eq!(seq.len(), lay.len());
+        assert_eq!(read_coefficients(&lay).unwrap().scans, None);
+    }
+    for bad in [
+        vec![("scans", "zigzag")],
+        vec![("layout", "jpeg")],
+        vec![("tables", "per_frame")],
+        // Three components are needed for the luma-first script.
+        vec![("process", "progressive"), ("scans", "successive_ycbcr")],
+    ] {
+        assert!(
+            make_encoder(&params(PixelFormat::Gray8, &bad)).is_err(),
+            "{bad:?}"
+        );
+    }
+}

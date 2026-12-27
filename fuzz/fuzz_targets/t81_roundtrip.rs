@@ -33,7 +33,7 @@ use libfuzzer_sys::fuzz_target;
 use oxideav_mjpeg::DecodeOptions;
 use oxideav_mjpeg::t81::{
     ArithConditioning, ColorSignalling, EncodeOptions, EntropyCoding, HuffmanTables, JpegProcess,
-    MarkerOrder,
+    MarkerOrder, ScanScript, StreamLayout,
 };
 
 const MAX_PIXELS: usize = 512;
@@ -270,6 +270,26 @@ fuzz_target!(|data: &[u8]| {
             _ => MarkerOrder::QuantFrameHuffman,
         };
         o.threads = 1 + (data[7] >> 6) as usize;
+        // Scan scripts (successive approximation included), tables
+        // fitted per scan and the stream layout. Tables defined scan by
+        // scan need the scans to follow the frame header in the same
+        // stream.
+        let pick = data[4] ^ data[6].rotate_left(3);
+        let per_scan_ok = !abbreviated && o.marker_order != MarkerOrder::TablesBeforeFrame;
+        o.scans = match pick & 3 {
+            1 => Some(ScanScript::spectral(nf)),
+            2 => Some(ScanScript::successive(nf)),
+            3 if nf == 3 => Some(ScanScript::successive_ycbcr()),
+            _ => None,
+        };
+        if per_scan_ok {
+            if pick & 4 != 0 {
+                o.layout = StreamLayout::LibjpegCompatible;
+            }
+            if pick & 8 != 0 {
+                o.tables = HuffmanTables::PerScan;
+            }
+        }
         o
     };
     let refs: Vec<&[u16]> = planes.iter().map(|p| p.as_slice()).collect();

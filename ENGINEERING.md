@@ -571,6 +571,77 @@ reproduces its entropy-coded segment byte for byte. `marker_order` and
 `conditioning` apply as in `encode`. Lossless and hierarchical frames
 are `Error::Unsupported`.
 
+The record also notes what the source's scan headers chose (#21):
+`scans`, the `ScanScript` of a progressive source, and
+`entropy_tables`, per component the `Td` of its first DC scan and the
+`Ta` of its first AC scan. Both are informational — read after the
+stream has decoded, from the marker segments alone, and compared by
+`==` like every other field.
+
+#### Scan scripts and successive approximation
+
+`EncodeOptions::scans` takes a `ScanScript`: a list of `ScanSpec {
+components, ss, se, ah, al }` (component indices, not identifiers).
+`ScanScript::validate(n)` applies T.81 §G.1.1.1 before anything is
+written: DC apart from AC (`Ss = 0` ⇒ `Se = 0`), one component per AC
+scan, a component's first DC scan ahead of its AC scans, `Ah = 0` for
+the first scan of a coefficient, `Ah` equal to the previous `Al` and
+`Al = Ah − 1` afterwards, `Ah`, `Al ≤ 13`, and every coefficient of
+every component brought to `Al = 0` — a script that would leave the
+picture short of its quantised levels is refused, as is one that codes
+a coefficient twice. Presets: `spectral(n)` (DC, then `1..=5` and
+`6..=63` per component), `successive(n)` (DC at `Al = 1`; per component
+`1..=5` and `6..=63` at `Al = 2`, then `1..=63` at `Al = 1`; the DC bit;
+per component `1..=63` at `Al = 0`) and `successive_ycbcr()` (ten scans,
+luma first, chroma whole at `Al = 1`).
+
+The coders follow Annex G: the §A.4 point transform (arithmetic shift
+for DC, division towards zero for AC); DC refinement as one bit per
+block; Huffman AC first scans with end-of-band runs (Table G.1,
+Figures G.3 – G.6); Huffman AC refinement with the correction bits of
+already non-zero coefficients buffered behind the code that passes
+over them (Figures G.7 – G.9); arithmetic first scans by Figure F.5
+over the band, arithmetic refinement by Figures G.10 / G.11 with the
+Table G.2 statistics (`EOBx` taken from the levels at the previous
+precision). End-of-band runs need `EOBn` codes, so they are used when
+the Huffman tables are fitted to the frame (`Optimal`, `PerScan`); with
+`Typical` tables, or a caller-supplied set, every block closes its own
+band. `HuffmanTables::PerScan` counts and defines the tables of each
+scan ahead of it.
+
+`tests/scan_scripts.rs`: 18 records (five samplings × three qualities,
+levels at the edge of the 8-bit range, four components, `P = 12`) ×
+four or five scripts (the presets, one with three bits of
+approximation and single-coefficient bands out of zig-zag order, one
+with DC split across scans) × typical / optimal / per-scan Huffman and
+arithmetic × restart intervals 0 / 1 / 7 — 900+ streams, each read back
+to the very coefficients and the very script; the 8-bit ones decode to
+the samples of the sequential stream here (1 and 3 workers) and in
+`djpeg` (400+ streams). 22 malformed scripts are refused by `validate`
+and by both writers.
+
+#### Stream layout
+
+`StreamLayout::LibjpegCompatible` changes where the entropy-table
+segments sit and what the scan headers select, to what the libjpeg
+family writes: `DHT` grouped by destination (DC then AC of each), a
+progressive Huffman frame with tables fitted and defined scan by scan
+and the successive-approximation script unless one is given, a `DAC`
+with the conditioning of the destinations in use ahead of every
+arithmetic scan that codes statistics (default values included), zero
+in the unused selector nibble of a scan header (`Ta` of a DC scan, `Td`
+of an AC or DC-refinement scan), and — for `encode_coefficients` — the
+entropy-table destinations of the record (`cjpeg -rgb` puts all three
+components on destination 0; YCCK puts `K` on 0). One further choice is
+not in T.81: Figure G.7 lets an end-of-band run with pending correction
+bits grow to `X'7FFF'` blocks. `jpegtran` closes it earlier; fed blocks
+carrying 1 to 63 correction bits each, it closed the run at the first
+block that brought the buffer past 937 bits in all 63 cases, and that
+is the rule the compatible layout applies
+(`COMPAT_CORRECTION_LIMIT`). The native layout keeps the Table G.1
+bound. See the README (*Coefficient level*) for the measured byte
+agreement.
+
 ## JPEG specifics
 
 ### General T.81 writer (`oxideav_mjpeg::t81`)
@@ -835,6 +906,10 @@ Rulings:
   lossless-only carriers.
 
 ### Progressive (SOF2) encode
+
+(The typed options take any scan script: `EncodeOptions::scans`, see
+*Scan scripts and successive approximation*. This section and the next
+describe the two fixed decompositions of the historical entry points.)
 
 Toggle progressive emission via `MjpegEncoder::set_progressive(true)`
 on the concrete encoder (construct it with
@@ -1963,6 +2038,17 @@ paths. Run with:
 ```text
 cargo bench -p oxideav-mjpeg --bench codec
 ```
+
+A `coefficients` group times the coefficient level on a 1600 × 1200
+4:2:0 quality-85 stream (Apple M-series, one core, release build):
+`read_coefficients` 1.45 ms; `encode_coefficients` sequential typical
+3.2 ms (183 231 bytes), sequential optimal 3.6 ms (176 528), built-in
+progressive 4.0 ms (179 708), spectral selection with end-of-band runs
+4.3 ms (179 042), ten-scan successive approximation 8.5 ms with one
+optimal table per destination (181 992) or per-scan tables (174 850 —
+the file of the compatible layout), sequential arithmetic 15 ms
+(159 823), successive-approximation arithmetic 24 ms (157 350);
+`decode` of the successive-approximation stream 5.5 ms.
 
 Fourteen small scenarios plus a `full_size` group (1600 × 1200
 `encode_rgb8` / `decode` / `decode_rgb8` per chroma layout, serial and

@@ -352,8 +352,34 @@ pub(super) fn ac_point(v: i16, al: u8) -> i32 {
 /// first block that brings the buffer past 937 bits in all 63 cases).
 pub(super) const COMPAT_CORRECTION_LIMIT: usize = 937;
 
+/// The correction bits of one block (at most 63), first bit highest.
+#[derive(Clone, Copy, Default)]
+struct Corrections {
+    bits: u64,
+    len: u32,
+}
+
+impl Corrections {
+    #[inline(always)]
+    fn push(&mut self, bit: u32) {
+        self.bits = (self.bits << 1) | u64::from(bit);
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn emit<S: SymbolSink>(self, sink: &mut S) {
+        if self.len > 32 {
+            sink.bits((self.bits >> 32) as u32, self.len - 32);
+            sink.bits(self.bits as u32, 32);
+        } else if self.len > 0 {
+            sink.bits(self.bits as u32, self.len);
+        }
+    }
+}
+
 /// End-of-band run and buffered correction bits of one AC scan
-/// (Figures G.3 and G.7: `EOBRUN`, `BE`, `BR`).
+/// (Figures G.3 and G.7: `EOBRUN` and `BE`; `BR` lives in the block
+/// coder).
 struct BandState {
     eobrun: u32,
     /// Longest run before it is written: `X'7FFF'` (Table G.1), or 1
@@ -361,8 +387,10 @@ struct BandState {
     max_run: u32,
     /// Close the run once more correction bits than this are buffered.
     correction_limit: usize,
-    be: Vec<u8>,
-    br: Vec<u8>,
+    /// `BE`: the correction bits of the blocks of the run, block by
+    /// block, and their number.
+    be: Vec<Corrections>,
+    be_bits: usize,
 }
 
 impl BandState {
@@ -372,7 +400,7 @@ impl BandState {
             max_run: if eob_runs { 0x7FFF } else { 1 },
             correction_limit,
             be: Vec::new(),
-            br: Vec::new(),
+            be_bits: 0,
         }
     }
 
@@ -387,19 +415,10 @@ impl BandState {
         let n = 31 - self.eobrun.leading_zeros();
         sink.ac(table, (n << 4) as u8, self.eobrun - (1 << n), n);
         self.eobrun = 0;
-        for &b in &self.be {
-            sink.bits(b as u32, 1);
+        for c in self.be.drain(..) {
+            c.emit(sink);
         }
-        self.be.clear();
-    }
-
-    /// `Append_BR_bits` (Figure G.9).
-    #[inline]
-    fn append_br<S: SymbolSink>(&mut self, sink: &mut S) {
-        for &b in &self.br {
-            sink.bits(b as u32, 1);
-        }
-        self.br.clear();
+        self.be_bits = 0;
     }
 }
 
@@ -448,71 +467,66 @@ fn ac_first<S: SymbolSink>(q: &[i16; 64], nz: u64, band: Band, st: &mut BandStat
 /// G.1.2.3 (Figure G.7): a later scan of the band `ss..=se` of one
 /// block, adding bit `al`. A coefficient that becomes non-zero at this
 /// bit is coded as run / size 1 with its sign; a coefficient already
-/// non-zero contributes one correction bit, buffered until the code
-/// that passes over it has been written.
+/// non-zero contributes one correction bit, buffered (`BR`) until the
+/// code that passes over it has been written.
 #[inline]
 fn ac_refine<S: SymbolSink>(q: &[i16; 64], nz: u64, band: Band, st: &mut BandState, sink: &mut S) {
     let Band { ss, se, al, table } = band;
-    let band = (u64::MAX >> (63 - se)) & (u64::MAX << ss);
-    let live = nz & band;
-    // EOB: the last coefficient of magnitude 1 at this precision.
-    let mut eob = 0usize;
-    let mut m = live;
+    let mask = (u64::MAX >> (63 - se)) & (u64::MAX << ss);
+    // The coefficients of the band that are non-zero at this precision
+    // (`cur`), and those among them of magnitude 1: the ones this scan
+    // makes non-zero.
+    let (mut cur, mut fresh) = (0u64, 0u64);
+    let mut m = nz & mask;
     while m != 0 {
-        let k = m.trailing_zeros() as usize;
+        let k = m.trailing_zeros();
         m &= m - 1;
-        if (q[k] as i32).unsigned_abs() >> al == 1 {
-            eob = k;
-        }
+        let t = (q[k as usize] as i32).unsigned_abs() >> al;
+        cur |= u64::from(t != 0) << k;
+        fresh |= u64::from(t == 1) << k;
     }
+    // EOB: the last coefficient of magnitude 1 (0 when there is none).
+    let eob = if fresh == 0 {
+        0
+    } else {
+        63 - fresh.leading_zeros() as usize
+    };
+    let mut br = Corrections::default();
     let mut run = 0u32;
     let mut next = ss;
-    let mut m = live;
+    let mut m = cur;
     while m != 0 {
         let k = m.trailing_zeros() as usize;
         m &= m - 1;
-        let t = (q[k] as i32).unsigned_abs() >> al;
-        if t == 0 {
-            // Still zero at this precision: part of the run.
-            continue;
-        }
-        // Zero-history coefficients since the last code (those between
-        // `next` and `k` that are zero at this precision).
-        run += zeros_between(q, next, k, al);
+        // Everything between two members of `cur` is zero here.
+        run += (k - next) as u32;
         next = k + 1;
         while run > 15 && k <= eob {
             st.flush(table, sink);
             sink.ac(table, 0xF0, 0, 0);
             run -= 16;
-            st.append_br(sink);
+            std::mem::take(&mut br).emit(sink);
         }
-        if t > 1 {
-            st.br.push((t & 1) as u8);
+        if fresh >> k & 1 == 0 {
+            br.push(((q[k] as i32).unsigned_abs() >> al) & 1);
             continue;
         }
         st.flush(table, sink);
         sink.ac(table, ((run << 4) | 1) as u8, u32::from(q[k] > 0), 1);
-        st.append_br(sink);
+        std::mem::take(&mut br).emit(sink);
         run = 0;
     }
-    run += zeros_between(q, next, se + 1, al);
-    if run > 0 || !st.br.is_empty() {
+    run += (se + 1 - next) as u32;
+    if run > 0 || br.len > 0 {
         st.eobrun += 1;
-        st.be.append(&mut st.br);
-        if st.eobrun >= st.max_run || st.be.len() > st.correction_limit {
+        if br.len > 0 {
+            st.be_bits += br.len as usize;
+            st.be.push(br);
+        }
+        if st.eobrun >= st.max_run || st.be_bits > st.correction_limit {
             st.flush(table, sink);
         }
     }
-}
-
-/// How many of the levels `from..to` are zero under point transform
-/// `al`.
-#[inline(always)]
-fn zeros_between(q: &[i16; 64], from: usize, to: usize, al: u8) -> u32 {
-    q[from..to]
-        .iter()
-        .filter(|&&v| (v as i32).unsigned_abs() >> al == 0)
-        .count() as u32
 }
 
 /// One scripted progressive scan into a concrete sink: the block walks

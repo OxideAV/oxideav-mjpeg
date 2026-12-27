@@ -671,9 +671,87 @@ mod registry_benches {
         group.finish();
     }
 
+    /// Coefficient level on a 1600 × 1200 4:2:0 picture at quality 85:
+    /// reading the record of a baseline stream, writing it back under
+    /// every entropy coding and scan structure (the stream sizes are
+    /// printed once), and decoding the successive-approximation
+    /// progression.
+    fn bench_coefficient_transcode(c: &mut Criterion) {
+        use oxideav_mjpeg::{
+            ChromaSubsampling, EncodeOptions, HuffmanTables, ScanScript, StreamLayout,
+            encode_coefficients, read_coefficients,
+        };
+        let mut group = c.benchmark_group("coefficients");
+        group.sample_size(20);
+        let (w, h) = (1600u32, 1200u32);
+        let rgb = make_full_size_rgb(w as usize, h as usize);
+        group.throughput(Throughput::Elements((w as u64) * (h as u64)));
+        let jpeg = oxideav_mjpeg::encode_rgb8(
+            w,
+            h,
+            &rgb,
+            &EncodeOptions::new()
+                .with_quality(85)
+                .with_chroma(ChromaSubsampling::Yuv420),
+        )
+        .expect("encode");
+        group.bench_function("read_1600x1200_420_baseline", |b| {
+            b.iter(|| black_box(read_coefficients(black_box(&jpeg)).expect("read")))
+        });
+        let coefs = read_coefficients(&jpeg).expect("read");
+        let seq = EncodeOptions::new();
+        let prog = EncodeOptions::new().with_progressive(true);
+        let successive = prog
+            .clone()
+            .with_scans(Some(ScanScript::successive_ycbcr()));
+        let mut successive_stream = Vec::new();
+        for (label, opts) in [
+            (
+                "sequential_typical",
+                seq.clone().with_tables(HuffmanTables::Typical),
+            ),
+            ("sequential_optimal", seq.clone()),
+            ("sequential_arithmetic", seq.clone().with_arithmetic(true)),
+            ("progressive_builtin", prog.clone()),
+            (
+                "progressive_spectral_runs",
+                prog.clone().with_scans(Some(ScanScript::spectral(3))),
+            ),
+            ("progressive_successive", successive.clone()),
+            (
+                "progressive_successive_per_scan",
+                successive.clone().with_tables(HuffmanTables::PerScan),
+            ),
+            (
+                "progressive_libjpeg_layout",
+                prog.clone().with_layout(StreamLayout::LibjpegCompatible),
+            ),
+            (
+                "progressive_successive_arithmetic",
+                successive.clone().with_arithmetic(true),
+            ),
+        ] {
+            let out = encode_coefficients(&coefs, &opts).expect("write");
+            eprintln!("coefficients/write_{label}: {} bytes", out.len());
+            if label == "progressive_successive_per_scan" {
+                successive_stream = out;
+            }
+            group.bench_function(format!("write_{label}"), |b| {
+                b.iter(|| black_box(encode_coefficients(black_box(&coefs), &opts).expect("write")))
+            });
+        }
+        group.bench_function("decode_1600x1200_420_successive", |b| {
+            b.iter(|| {
+                black_box(oxideav_mjpeg::decode(black_box(&successive_stream)).expect("decode"))
+            })
+        });
+        group.finish();
+    }
+
     criterion_group!(
         benches,
         bench_full_size,
+        bench_coefficient_transcode,
         bench_reference_compat_decode,
         bench_baseline_encode,
         bench_baseline_decode,

@@ -72,8 +72,8 @@ fn main() -> Result<(), oxideav_mjpeg::Error> {
 | `encode_rgb8(w, h, &[u8], &opts)` | RGB → full-range YCbCr (T.871 §7), chroma box-filtered to `opts.chroma` (4:2:0 default), JFIF APP0 written. |
 | `encode_rgba8(w, h, &[u8], &opts)` | Same, **alpha dropped** — JPEG has no alpha mechanism. |
 | `encode_to<W: Write>(&img, &opts, w)` | Streaming variant of `encode`. |
-| `read_coefficients(&[u8]) -> Result<JpegCoefficients>` | The quantised DCT coefficients and quantisation tables of a DCT frame (sequential / progressive, Huffman / arithmetic, `P` = 8 / 12), entropy-decoded only: no dequantisation, no IDCT (see *Coefficient level*). `read_coefficients_with` takes `DecodeOptions` limits / tables. |
-| `decode_coefficients(&JpegCoefficients, &DecodeOptions)` / `encode_coefficients(&JpegCoefficients, &EncodeOptions)` | Render a record with this crate's dequantisation + IDCT; entropy-code one (Huffman sequential / progressive, typical or optimal tables) without touching a coefficient — a lossless transcode. |
+| `read_coefficients(&[u8]) -> Result<JpegCoefficients>` | The quantised DCT coefficients and quantisation tables of a DCT frame (sequential / progressive, Huffman / arithmetic, `P` = 8 / 12), entropy-decoded only: no dequantisation, no IDCT (see *Coefficient level*). Also notes the scan script of a progressive source and the entropy-table destinations its scans selected. `read_coefficients_with` takes `DecodeOptions` limits / tables. A plain `decode` does none of this work. |
+| `decode_coefficients(&JpegCoefficients, &DecodeOptions)` / `encode_coefficients(&JpegCoefficients, &EncodeOptions)` | Render a record with this crate's dequantisation + IDCT; entropy-code one (sequential or progressive, Huffman or arithmetic, any scan script) without touching a coefficient — a lossless transcode. With `StreamLayout::LibjpegCompatible` the file is byte for byte what `jpegtran` writes for the same coefficients (see *Coefficient level*). |
 
 `JpegImage { width, height, format: PixelFormat, planes: Vec<Plane>,
 color: ColorInfo, metadata: Metadata, precision }` with `new` /
@@ -222,7 +222,7 @@ metadata exactly for every layout above (`tests/standalone_api.rs`,
 |---|---|---|
 | `quality` | 75 | `1..=100`, Annex K quantiser scaling (DCT processes). |
 | `process` | `Sequential` | `with_progressive(bool)`, `with_lossless(predictor)`, `with_process(JpegProcess)`. |
-| `tables` | `Optimal` | Annex K.2 `Optimal` tables from the frame's own statistics (one quantisation pass feeds both the counting and the emission) or K.3 `Typical` (`with_optimal_tables(false)`; RTP/JPEG carries only these). |
+| `tables` | `Optimal` | Annex K.2 `Optimal` tables from the frame's own statistics (one quantisation pass feeds both the counting and the emission), K.3 `Typical` (`with_optimal_tables(false)`; RTP/JPEG carries only these), or `PerScan`: K.2 tables fitted to each scan of a progressive frame and defined ahead of it. |
 | `quantisation` | `RateDistortion` | `RateDistortion`: AC levels chosen per block for least squared error + λ · bits (see *Encoder quality*); `Nearest`: T.81 §A.3.4 rounding. |
 | `chroma` | `Yuv420` | Layout `encode_rgb8` / `encode_rgba8` convert to (`Yuv444` / `Yuv422` / `Yuv420` / `Yuv411` / `GrayscaleOnly`). `encode(&JpegImage)` uses the image's own layout. |
 | `restart_interval` | 0 | `DRI` + `RSTm` every *n* MCUs. |
@@ -232,6 +232,8 @@ metadata exactly for every layout above (`tests/standalone_api.rs`,
 | `entropy` | `Huffman` | `EntropyCoding::Arithmetic` (`with_arithmetic(true)`) codes with the Annex D arithmetic coder: `SOF9` sequential, `SOF10` progressive, `SOF11` lossless, no `DHT`. |
 | `conditioning` | `L = 0`, `U = 1`, `Kx = 5` | `ArithConditioning` of the arithmetic models (§F.1.4.4.1.4 / §F.1.4.4.2.1); a non-default value is written as a `DAC` segment (the lossless process uses `L` / `U` only). |
 | `marker_order` | `QuantFrameHuffman` | Where the tables sit relative to the frame header (§B.2.1 allows all three): `QuantFrameHuffman` = `DQT SOFn DHT`, `TablesBeforeFrame` = `DQT DHT SOFn`, `FrameBeforeTables` = `SOFn DQT DHT`. Scan data is identical. |
+| `scans` | `None` | The scans of a progressive frame. `None`: one interleaved DC scan, then per component the bands `1..=5` and `6..=63`, full precision, no end-of-band runs. A `ScanScript` (`spectral(n)`, `successive(n)`, `successive_ycbcr()`, or any list of `ScanSpec { components, ss, se, ah, al }` that passes `validate`) chooses components, band and bit positions per scan — successive approximation under Huffman and arithmetic coding — and codes end-of-band runs when the tables are fitted (`Optimal` / `PerScan`). |
+| `layout` | `Native` | `StreamLayout::LibjpegCompatible` lays the stream out as the libjpeg family of writers does: `DHT` grouped by destination, tables fitted and defined per scan in a progressive Huffman frame, the successive-approximation script by default, a `DAC` ahead of every arithmetic scan, unused scan-header selectors zero. Same coefficients either way. |
 | `threads` | 1 | Workers for one picture: the RGB → YCbCr conversion and the transform + quantisation run in that many row bands (entropy coding stays serial). Byte-identical output for every value. The registry encoder takes it from `Encoder::set_execution_context`. |
 | `precision`, `sampling`, `table_ids`, `abbreviated` | 8, `[]`, `[]`, `false` | Plane-level writer knobs (`EncodeOptions::encode(w, h, planes)`); `encode(&JpegImage)` derives precision and sampling from the image. |
 
@@ -240,7 +242,9 @@ The registry encoder's `MjpegEncoderOptions` (`CodecOptions` keys
 `lossless`), `precision`, `restart`, `abbreviated`, `predictor`,
 `point_transform`, `sampling`, `chroma`, `adobe_transform`, `jfif`,
 `quantisation` (`nearest` / `rd`), `entropy` (`huffman` / `arithmetic`),
-`marker_order` (`quant_frame_huffman` / `tables_first` / `frame_first`)) is the string-bag twin of this
+`marker_order` (`quant_frame_huffman` / `tables_first` / `frame_first`),
+`scans` (`spectral` / `successive` / `successive_ycbcr`), `layout`
+(`native` / `libjpeg`); `tables` also takes `per_scan`) is the string-bag twin of this
 record (`#[non_exhaustive]`, `new()` / `with_*`). Its defaults stay
 `typical` tables and `nearest` levels, the streams RTP/JPEG and
 table-less Motion-JPEG consumers expect. `chroma` applies the `encode_rgb8` conversion to `Rgb24`
@@ -266,6 +270,58 @@ registry encoder embeds the stream's `CodecParameters::blobs`.
 | `threads` | 1 | Workers per picture: an interleaved sequential Huffman scan with a restart interval decodes its intervals in parallel (T.81 §E.1.4), byte-identical to the serial decode, which is used whenever the `RSTm` markers do not delimit the intervals exactly; a frame decoded scan by scan into coefficients (progressive, arithmetic, non-interleaved) is reconstructed in block rows shared among the workers; `decode_rgb8_with` / `decode_rgba8_with` also convert to RGB in that many row bands (`ConvertOptions::threads`), with the same pixels. The registry decoder takes it from `Decoder::set_execution_context`. |
 
 Breaches are `Error::LimitExceeded`.
+
+## Coefficient level
+
+```rust
+use oxideav_mjpeg::{EncodeOptions, HuffmanTables, StreamLayout, encode_coefficients, read_coefficients};
+
+fn rotate(bytes: &[u8]) -> Result<Vec<u8>, oxideav_mjpeg::Error> {
+    let coefs = read_coefficients(bytes)?;          // quantised levels + tables, nothing decoded further
+    let turned = coefs.rotated(1)?;                 // exact, in the DCT domain (also transposed / flipped_* / cropped)
+    let opts = EncodeOptions::default()
+        .with_layout(StreamLayout::LibjpegCompatible)
+        .with_tables(HuffmanTables::Typical)        // what `jpegtran` without `-optimize` writes
+        .with_progressive(true);
+    encode_coefficients(&turned, &opts)             // the file `jpegtran -rotate 90 -progressive` writes
+}
+```
+
+`JpegCoefficients { width, height, precision, kind, quant_tables,
+components, adobe_transform, jfif, metadata, scans, entropy_tables }`;
+each `CoefficientComponent { id, h, v, quant_id, blocks }` holds its
+MCU-padded block grid in raster order, 64 levels per block in natural
+order (`v × 8 + u`), as do the quantisation tables. Multiply by the
+table and run your own inverse DCT, or call `decode_coefficients`.
+
+Writing a record back never changes a level. What the options choose:
+
+| Option | Effect on the file |
+|---|---|
+| `process`, `entropy` | `SOF0` / `SOF1` / `SOF2` (Huffman), `SOF9` / `SOF10` (arithmetic). |
+| `tables` | Typical, optimal, or optimal per scan. |
+| `scans` | The progression: any valid `ScanScript`; `coefs.scans` is the source's own. |
+| `restart_interval`, `marker_order`, `conditioning`, `metadata`, `jfif` | As in `encode`. |
+| `layout` | `Native`, or `LibjpegCompatible`: the record's entropy-table destinations are kept and the segments are laid out as `jpegtran` lays them out. |
+
+Measured against the black-box transcoder `jpegtran` (libjpeg-turbo
+3.2.1), each file compared byte for byte with `encode_coefficients`
+under `LibjpegCompatible` of the same record: 1 116 transcodes of
+`cjpeg` sources from 7 × 9 to 640 × 480 (4:4:4, 4:2:2, 4:2:0, 4:4:0,
+mixed chroma factors; YCbCr, RGB, grey; quality 20 to 97; Huffman,
+arithmetic and progressive sources) under nine switch sets (plain,
+`-optimize`, `-progressive`, `-arithmetic`, `-arithmetic -progressive`,
+and plain / progressive / both arithmetic forms with `-restart`), 684
+more of four 1280 × 720 to 2048 × 1536 test pictures at quality 3 to
+100, and an ImageMagick YCCK file: identical in every case. The test
+suite keeps 33 of those files (`tests/libjpeg_layout.rs`) and repeats a
+1 240-transcode matrix live when the tools are installed. T.81 leaves
+one choice of the progressive Huffman coder to the writer — when to
+close an end-of-band run that has correction bits waiting (Figure G.7
+bounds only the run length); the compatible layout closes it where
+`jpegtran` was observed to (the first block that brings the buffer past
+937 bits), the native layout lets it run to the Table G.1 limit and is
+smaller.
 
 ## Metadata and colour
 
@@ -358,6 +414,12 @@ Breaches are `Error::LimitExceeded`.
   `Gray10Le` / `Gray16Le` under a DCT process, an Exif block over
   65 527 bytes, an XMP packet over 65 502 bytes, an ICC profile over
   16 707 345 bytes (255 chunks).
+* Marker segments are read in any order §B.2.1 allows: `DQT`, `DHT`,
+  `DAC`, `DRI`, `COM` and `APPn` ahead of or behind the frame header
+  and between scans, several tables in one segment, tables repeated or
+  redefined between scans, fill bytes ahead of any marker
+  (`tests/marker_tolerance.rs`: every rotation of the header segments
+  of five kinds of stream decodes to the same samples).
 * Hostile input returns `Error`, never panics — sixteen fuzz targets
   (`fuzz/`), `standalone_api` and `metadata_embed` among them, run
   daily.

@@ -706,6 +706,14 @@ pub struct MjpegEncoderOptions {
     /// Entropy coding: `huffman` (empty, the default) or `arithmetic`
     /// (`SOF9` / `SOF10` / `SOF11`).
     pub entropy: String,
+    /// Scan script of the progressive process: empty (the built-in
+    /// spectral selection), `spectral`, `successive` or
+    /// `successive_ycbcr` ([`crate::ScanScript`] presets, sized for the
+    /// frame's component count).
+    pub scans: String,
+    /// Stream layout: `native` (empty, the default) or `libjpeg`
+    /// ([`crate::StreamLayout`]).
+    pub layout: String,
 }
 
 impl Default for MjpegEncoderOptions {
@@ -726,6 +734,8 @@ impl Default for MjpegEncoderOptions {
             quantisation: String::new(),
             marker_order: String::new(),
             entropy: String::new(),
+            scans: String::new(),
+            layout: String::new(),
         }
     }
 }
@@ -742,7 +752,7 @@ impl MjpegEncoderOptions {
         self
     }
 
-    /// `"typical"` or `"optimal"` Huffman tables.
+    /// `"typical"`, `"optimal"` or `"per_scan"` Huffman tables.
     pub fn with_tables(mut self, tables: impl Into<String>) -> Self {
         self.tables = tables.into();
         self
@@ -823,6 +833,19 @@ impl MjpegEncoderOptions {
         self
     }
 
+    /// `"spectral"`, `"successive"` or `"successive_ycbcr"` (empty =
+    /// the built-in spectral selection): the progressive scan script.
+    pub fn with_scans(mut self, scans: impl Into<String>) -> Self {
+        self.scans = scans.into();
+        self
+    }
+
+    /// `"native"` or `"libjpeg"` (empty = native): the stream layout.
+    pub fn with_layout(mut self, layout: impl Into<String>) -> Self {
+        self.layout = layout.into();
+        self
+    }
+
     /// `"quant_frame_huffman"`, `"tables_first"` or `"frame_first"`
     /// (empty = the first).
     pub fn with_marker_order(mut self, marker_order: impl Into<String>) -> Self {
@@ -863,9 +886,21 @@ impl CodecOptionsStruct for MjpegEncoderOptions {
         },
         OptionField {
             name: "tables",
-            kind: OptionKind::Enum(&["typical", "optimal"]),
+            kind: OptionKind::Enum(&["typical", "optimal", "per_scan"]),
             default: OptionValue::String(String::new()),
-            help: "Huffman tables: Annex K.3 typical or Annex K.2 optimal (per-frame statistics)",
+            help: "Huffman tables: Annex K.3 typical, Annex K.2 optimal (per-frame statistics) or per_scan (K.2 tables fitted to each scan of a progressive frame)",
+        },
+        OptionField {
+            name: "scans",
+            kind: OptionKind::Enum(&["spectral", "successive", "successive_ycbcr"]),
+            default: OptionValue::String(String::new()),
+            help: "progressive scan script: spectral selection, or successive approximation (generic, or the ten-scan luma-first one for YCbCr); default: spectral selection without end-of-band runs",
+        },
+        OptionField {
+            name: "layout",
+            kind: OptionKind::Enum(&["native", "libjpeg"]),
+            default: OptionValue::String(String::new()),
+            help: "stream layout: native (default) or libjpeg (table segments, scan headers and progressive script as the libjpeg family writes them)",
         },
         OptionField {
             name: "quantisation",
@@ -954,6 +989,8 @@ impl CodecOptionsStruct for MjpegEncoderOptions {
             "quantisation" => self.quantisation = v.as_str()?.to_owned(),
             "marker_order" => self.marker_order = v.as_str()?.to_owned(),
             "entropy" => self.entropy = v.as_str()?.to_owned(),
+            "scans" => self.scans = v.as_str()?.to_owned(),
+            "layout" => self.layout = v.as_str()?.to_owned(),
             "process" => self.process = v.as_str()?.to_owned(),
             "precision" => self.precision = v.as_u32()?,
             "restart" => self.restart = v.as_u32()?,
@@ -1196,8 +1233,13 @@ impl MjpegEncoderOptions {
         let tables = match self.tables.as_str() {
             "typical" | "" => HuffmanTables::Typical,
             "optimal" => HuffmanTables::Optimal,
+            "per_scan" => HuffmanTables::PerScan,
             other => return Err(Error::invalid(format!("MJPEG encoder: tables '{other}'"))),
         };
+        if !self.scans.is_empty() {
+            // (Sized for the frame when the options are applied.)
+            crate::ScanScript::parse(&self.scans, 3)?;
+        }
         let quantisation = match self.quantisation.as_str() {
             "nearest" | "" => crate::Quantisation::Nearest,
             "rd" => crate::Quantisation::RateDistortion,
@@ -1241,6 +1283,7 @@ impl MjpegEncoderOptions {
             quantisation,
             marker_order: crate::MarkerOrder::parse(&self.marker_order)?,
             entropy: crate::EntropyCoding::parse(&self.entropy)?,
+            layout: crate::StreamLayout::parse(&self.layout)?,
             ..EncodeOptions::default()
         })
     }
@@ -1679,7 +1722,12 @@ impl MjpegEncoder {
     /// for the current layout.
     fn apply_option_bag(&mut self, opts: &MjpegEncoderOptions) -> Result<()> {
         let lossless_only = self.layout.lossless_only && self.chroma.is_none();
-        self.set_encode_options(opts.to_encode_options_for(lossless_only)?)?;
+        let mut eo = opts.to_encode_options_for(lossless_only)?;
+        if !opts.scans.is_empty() {
+            let nf = self.layout.shape(self.chroma).nf;
+            eo.scans = Some(crate::ScanScript::parse(&opts.scans, nf)?);
+        }
+        self.set_encode_options(eo)?;
         self.general_from_bag = true;
         Ok(())
     }

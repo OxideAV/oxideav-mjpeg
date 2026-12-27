@@ -3712,7 +3712,8 @@ impl EncodeOptions {
         if !optimise {
             return Ok(t);
         }
-        let setup = self.scan_setup(comps.len(), self.is_ycbcr(comps.len()), true, false)?;
+        // (The set is for `encode_with_tables`: counted as that codes.)
+        let setup = self.scan_setup(comps.len(), self.is_ycbcr(comps.len()), true, true)?;
         let (_, t) = encode_frame_opts(
             frame,
             comps,

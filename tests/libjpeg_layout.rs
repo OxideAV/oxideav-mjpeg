@@ -383,3 +383,175 @@ fn pixel_encode_headers_are_the_validator_headers() {
         assert_eq!(header(&native) == header(&want), src == "gray");
     }
 }
+
+/// Lossless pixel encodes: the lossless process leaves nothing to the
+/// encoder but the tables and the layout, so with fitted tables and the
+/// compatible layout this crate writes the file `cjpeg -lossless`
+/// writes. `fixtures/layout/ll_*.jpg` are `cjpeg -lossless psv[,Pt]`
+/// of the 61×45 picture (`ll_rgb_*`: Adobe RGB, one table for the
+/// three components), of its green plane (`ll_gray_p7`) and of a
+/// 12-bit grey ramp (`-precision 12`), two of them with `-restart`
+/// (in sample rows). Each is decoded and coded again from its samples.
+#[test]
+fn lossless_pixel_encodes_are_the_validator_files() {
+    for (name, predictor, point_transform, restart) in [
+        ("ll_rgb_p1", 1u8, 0u8, 0u16),
+        ("ll_rgb_p4_pt2_rst2", 4, 2, 122),
+        ("ll_gray_p7", 7, 0, 0),
+        ("ll_gray12_p2_pt1_rst1", 2, 1, 61),
+    ] {
+        let want = std::fs::read(format!("{DIR}/{name}.jpg")).unwrap();
+        let img = decode(&want).unwrap();
+        let mut o = EncodeOptions::default()
+            .with_layout(StreamLayout::LibjpegCompatible)
+            .with_restart_interval(restart);
+        o.process = JpegProcess::Lossless {
+            predictor,
+            point_transform,
+        };
+        let got = oxideav_mjpeg::encode(&img, &o).unwrap();
+        assert!(
+            got == want,
+            "{name}: {} bytes against the validator's {}",
+            got.len(),
+            want.len()
+        );
+        // The native layout gives G and B a table of their own: another
+        // file, the same samples.
+        let native =
+            oxideav_mjpeg::encode(&img, &o.clone().with_layout(StreamLayout::Native)).unwrap();
+        assert_eq!(native == want, name.starts_with("ll_gray"), "{name}");
+        let back = decode(&native).unwrap();
+        for (a, b) in back.planes.iter().zip(&img.planes) {
+            assert!(a.data == b.data, "{name}: native layout samples");
+        }
+    }
+}
+
+/// Exact transforms, then the compatible layout: the file `jpegtran`
+/// writes for the same transform. `fixtures/coefficients/flip_h.jpg`
+/// and `transpose.jpg` are committed transcoder output of
+/// `flip_src.jpg`; the others are compared live when the tool is
+/// installed.
+#[test]
+fn transformed_records_are_written_as_the_transcoder_writes_them() {
+    let coef_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/coefficients");
+    let src_path = format!("{coef_dir}/flip_src.jpg");
+    let src = read_coefficients(&std::fs::read(&src_path).unwrap()).unwrap();
+    let plain = options("seq");
+    for (file, record) in [
+        ("flip_h.jpg", src.flipped_horizontal().unwrap()),
+        ("transpose.jpg", src.transposed()),
+    ] {
+        let want = std::fs::read(format!("{coef_dir}/{file}")).unwrap();
+        let got = encode_coefficients(&record, &plain).unwrap();
+        assert!(
+            got == want,
+            "{file}: {} bytes against {}",
+            got.len(),
+            want.len()
+        );
+    }
+    let dir = std::env::temp_dir().join(format!("oxideav-mjpeg-tr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("t.jpg").to_string_lossy().into_owned();
+    let mut compared = 0;
+    type Transform = fn(&JpegCoefficients) -> JpegCoefficients;
+    let transforms: [(&[&str], Transform); 7] = [
+        (&["-rotate", "90"], |c| c.rotated(1).unwrap()),
+        (&["-rotate", "180"], |c| c.rotated(2).unwrap()),
+        (&["-rotate", "270"], |c| c.rotated(3).unwrap()),
+        (&["-flip", "vertical"], |c| c.flipped_vertical().unwrap()),
+        (&["-transverse"], |c| c.rotated(2).unwrap().transposed()),
+        (&["-crop", "32x16+16+16"], |c| {
+            c.cropped(16, 16, 32, 16).unwrap()
+        }),
+        (&["-transpose"], |c| c.transposed()),
+    ];
+    'all: for (switches, transform) in transforms {
+        let record = transform(&src);
+        for variant in ["seq", "opt", "prog", "arith", "arith_prog", "prog_rst3"] {
+            let mut a: Vec<&str> = vec!["-copy", "all"];
+            a.extend_from_slice(switches);
+            a.extend_from_slice(match variant {
+                "opt" => &["-optimize"],
+                "prog" => &["-progressive"],
+                "arith" => &["-arithmetic"],
+                "arith_prog" => &["-arithmetic", "-progressive"],
+                "prog_rst3" => &["-progressive", "-restart", "3B"],
+                _ => &[],
+            });
+            a.extend(["-outfile", &out, &src_path]);
+            if run("jpegtran", &a).is_none() {
+                break 'all; // tool not installed
+            }
+            let want = std::fs::read(&out).unwrap();
+            let got = encode_coefficients(&record, &options(variant)).unwrap();
+            assert!(
+                got == want,
+                "{switches:?} {variant}: {} bytes against {}",
+                got.len(),
+                want.len()
+            );
+            compared += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(compared == 0 || compared == 42, "{compared} compared");
+}
+
+/// Entropy-table destinations of a pixel encode under the compatible
+/// layout: one for R, G and B, and the luma one for the K of YCCK —
+/// what the validator files of those kinds carry. The native layout
+/// keeps a second destination for every component after the first.
+#[test]
+fn pixel_encodes_share_destinations_as_the_validator_does() {
+    use oxideav_mjpeg::ColorSignalling;
+    let plane: Vec<u16> = (0..16 * 16).map(|i| (i * 5 % 256) as u16).collect();
+    let planes = [&plane[..], &plane[..], &plane[..], &plane[..]];
+    for (signalling, n, compatible, native) in [
+        (
+            ColorSignalling::Rgb,
+            3,
+            vec![(0, 0); 3],
+            vec![(0, 0), (1, 1), (1, 1)],
+        ),
+        (
+            ColorSignalling::Cmyk {
+                adobe_transform: Some(2),
+            },
+            4,
+            vec![(0, 0), (1, 1), (1, 1), (0, 0)],
+            vec![(0, 0), (1, 1), (1, 1), (1, 1)],
+        ),
+        (
+            ColorSignalling::Jfif,
+            3,
+            vec![(0, 0), (1, 1), (1, 1)],
+            vec![(0, 0), (1, 1), (1, 1)],
+        ),
+    ] {
+        for (layout, want) in [
+            (StreamLayout::LibjpegCompatible, &compatible),
+            (StreamLayout::Native, &native),
+        ] {
+            let o = EncodeOptions::default()
+                .with_signalling(signalling)
+                .with_layout(layout);
+            let out = o.encode(16, 16, &planes[..n]).unwrap().data;
+            let c = read_coefficients(&out).unwrap();
+            assert_eq!(&c.entropy_tables, want, "{signalling:?} {layout:?}");
+            // Explicit destinations are the caller's, whatever the layout.
+            let ids: Vec<(u8, u8)> = (0..n as u8).map(|i| (i % 2, 1 - i % 2)).collect();
+            let out = o
+                .clone()
+                .with_table_ids(ids.clone())
+                .encode(16, 16, &planes[..n])
+                .unwrap()
+                .data;
+            let c = read_coefficients(&out).unwrap();
+            let want: Vec<(u8, u8)> = ids.iter().map(|t| (t.1, t.1)).collect();
+            assert_eq!(c.entropy_tables, want, "{signalling:?} {layout:?} explicit");
+        }
+    }
+}

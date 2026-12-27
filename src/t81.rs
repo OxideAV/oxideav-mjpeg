@@ -8,9 +8,10 @@
 //! * **Sequential DCT** (`SOF0` baseline at `P = 8` with table
 //!   destinations 0/1 and 8-bit `Qk`; `SOF1` extended sequential
 //!   otherwise, including `P = 12`), T.81 Annex F.1.
-//! * **Progressive DCT** (`SOF2`, spectral selection: one interleaved
-//!   DC scan, then per component the AC bands `1..=5` and `6..=63`),
-//!   T.81 Annex G.1 — `P = 8` or `12`.
+//! * **Progressive DCT** (`SOF2`; by default spectral selection: one
+//!   interleaved DC scan, then per component the AC bands `1..=5` and
+//!   `6..=63`; with a [`ScanScript`] any progression, successive
+//!   approximation included), T.81 Annex G.1 — `P = 8` or `12`.
 //! * **Lossless** (`SOF3`, Table H.1 predictors 1..=7, point transform),
 //!   T.81 Annex H.1 — `P ∈ 2..=16`.
 //!
@@ -3821,7 +3822,21 @@ impl EncodeOptions {
             .map(|i| {
                 let (h, v) = sampling[i];
                 let (quant_id, huff_id) = if self.table_ids.is_empty() {
-                    if i == 0 { (0, 0) } else { (1, 1) }
+                    let (q, th) = if i == 0 { (0, 0) } else { (1, 1) };
+                    // The compatible layout shares entropy-table
+                    // destination 0 among the components that are not
+                    // chroma: all of R, G, B, and the K of YCCK. (The
+                    // quantisation destination is not a matter of
+                    // layout and stays.)
+                    let shared = self.layout == StreamLayout::LibjpegCompatible
+                        && match signalling {
+                            ColorSignalling::Rgb => true,
+                            ColorSignalling::Cmyk {
+                                adobe_transform: Some(2),
+                            } => i == 3,
+                            _ => false,
+                        };
+                    (q, if shared { 0 } else { th })
                 } else {
                     self.table_ids[i]
                 };

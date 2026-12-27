@@ -233,7 +233,7 @@ metadata exactly for every layout above (`tests/standalone_api.rs`,
 | `conditioning` | `L = 0`, `U = 1`, `Kx = 5` | `ArithConditioning` of the arithmetic models (§F.1.4.4.1.4 / §F.1.4.4.2.1); a non-default value is written as a `DAC` segment (the lossless process uses `L` / `U` only). |
 | `marker_order` | `QuantFrameHuffman` | Where the tables sit relative to the frame header (§B.2.1 allows all three): `QuantFrameHuffman` = `DQT SOFn DHT`, `TablesBeforeFrame` = `DQT DHT SOFn`, `FrameBeforeTables` = `SOFn DQT DHT`. Scan data is identical. |
 | `scans` | `None` | The scans of a progressive frame. `None`: one interleaved DC scan, then per component the bands `1..=5` and `6..=63`, full precision, no end-of-band runs. A `ScanScript` (`spectral(n)`, `successive(n)`, `successive_ycbcr()`, or any list of `ScanSpec { components, ss, se, ah, al }` that passes `validate`) chooses components, band and bit positions per scan — successive approximation under Huffman and arithmetic coding — and codes end-of-band runs when the tables are fitted (`Optimal` / `PerScan`). |
-| `layout` | `Native` | `StreamLayout::LibjpegCompatible` lays the stream out as the libjpeg family of writers does: `DHT` grouped by destination, tables fitted and defined per scan in a progressive Huffman frame, the successive-approximation script by default, a `DAC` ahead of every arithmetic scan, unused scan-header selectors zero. Same coefficients either way. |
+| `layout` | `Native` | `StreamLayout::LibjpegCompatible` lays the stream out as the libjpeg family of writers does: `DHT` grouped by destination, tables fitted and defined per scan in a progressive Huffman frame, the successive-approximation script by default, a `DAC` ahead of every arithmetic scan, unused scan-header selectors zero, one entropy-table destination for R, G, B and for the K of YCCK. Same levels and samples either way. |
 | `threads` | 1 | Workers for one picture: the RGB → YCbCr conversion and the transform + quantisation run in that many row bands (entropy coding stays serial). Byte-identical output for every value. The registry encoder takes it from `Encoder::set_execution_context`. |
 | `precision`, `sampling`, `table_ids`, `abbreviated` | 8, `[]`, `[]`, `false` | Plane-level writer knobs (`EncodeOptions::encode(w, h, planes)`); `encode(&JpegImage)` derives precision and sampling from the image. |
 
@@ -322,6 +322,25 @@ bounds only the run length); the compatible layout closes it where
 `jpegtran` was observed to (the first block that brings the buffer past
 937 bits), the native layout lets it run to the Table G.1 limit and is
 smaller.
+
+The exact transforms keep the agreement: `rotated`, `flipped_*`,
+`transposed` and `cropped` of a 48 × 32 4:2:0 file, written under six
+switch sets each, are the files `jpegtran -rotate` / `-flip` /
+`-transpose` / `-transverse` / `-crop` writes (44 files).
+
+From pixels, the same layout gives:
+
+* **lossless** — the file `cjpeg -lossless psv[,Pt]` writes from the
+  same samples, byte for byte: RGB and grey, 8 and 12 bits, predictors
+  1 to 7, point transform, restart intervals (four committed files;
+  checked on pictures up to 1920 × 1080);
+* **sequential DCT, typical tables** — the header `cjpeg` writes at the
+  same quality and sampling (`JFIF`, `DQT`, `SOF0`, `DHT`, `SOS`), byte
+  for byte. The entropy-coded data is not `cjpeg`'s: against it, 0.03 %
+  to 0.11 % of the luma levels and 0.05 % to 0.84 % of the chroma
+  levels of two 1600 × 1200 / 1920 × 1080 test pictures differ at
+  quality 85 (rounding in the colour conversion, the chroma
+  downsampling and the forward transform, none of which T.81 fixes).
 
 ## Metadata and colour
 

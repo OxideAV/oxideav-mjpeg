@@ -632,7 +632,9 @@ arithmetic scan that codes statistics (default values included), zero
 in the unused selector nibble of a scan header (`Ta` of a DC scan, `Td`
 of an AC or DC-refinement scan), and — for `encode_coefficients` — the
 entropy-table destinations of the record (`cjpeg -rgb` puts all three
-components on destination 0; YCCK puts `K` on 0). One further choice is
+components on destination 0; YCCK puts `K` on 0); a pixel encode
+without explicit `table_ids` makes the same assignment (entropy
+destinations only — the quantisation destinations are not layout). One further choice is
 not in T.81: Figure G.7 lets an end-of-band run with pending correction
 bits grow to `X'7FFF'` blocks. `jpegtran` closes it earlier; fed blocks
 carrying 1 to 63 correction bits each, it closed the run at the first

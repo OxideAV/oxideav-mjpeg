@@ -305,7 +305,19 @@ pub enum StreamLayout {
     /// * a scan header's unused selector nibble is zero (`Ta` in a DC
     ///   scan, `Td` in an AC scan);
     /// * [`crate::encode_coefficients`] keeps the entropy-table
-    ///   destinations the record carries.
+    ///   destinations the record carries;
+    /// * a pixel encode without explicit
+    ///   [`table_ids`](super::EncodeOptions::table_ids) puts the
+    ///   components that are not chroma on entropy-table destination 0:
+    ///   all three of an RGB-signalled frame, and the `K` of YCCK (the
+    ///   quantisation destinations are not layout and stay as they
+    ///   are).
+    ///
+    /// With it a lossless encode is the file `cjpeg -lossless` writes
+    /// from the same samples, and a sequential DCT encode with typical
+    /// tables carries the header `cjpeg` writes (the levels of a DCT
+    /// encode come from this crate's own colour conversion and forward
+    /// transform, and are not the validator's).
     LibjpegCompatible,
 }
 

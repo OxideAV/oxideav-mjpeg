@@ -37,7 +37,9 @@
 //! plus a set of streams written by this crate's own encoder (every
 //! sampling layout, odd sizes, progressive / restart) is decoded by
 //! `tjDecompress2` (accurate DCT, default upsampling) and compared byte for
-//! byte; the test skips that half silently when the library is missing.
+//! byte. Adobe CMYK and YCCK are compared as four channels of ink, with
+//! the committed oracle covering their conversion to RGB. This live
+//! check is optional when the library is missing.
 
 use oxideav_mjpeg::{
     ChromaSubsampling, ChromaUpsampling, ConvertOptions, DecodeOptions, EncodeOptions, IdctMethod,
@@ -304,7 +306,7 @@ fn card(w: u32, h: u32) -> Vec<u8> {
 }
 
 /// Streams from this crate's encoder covering every RGB-input layout.
-fn own_streams() -> Vec<(String, Vec<u8>)> {
+fn own_streams() -> Vec<(String, u32, u32, Vec<u8>)> {
     let layouts = [
         ChromaSubsampling::Yuv444,
         ChromaSubsampling::Yuv422,
@@ -331,7 +333,7 @@ fn own_streams() -> Vec<(String, Vec<u8>)> {
             ] {
                 let opts = opts.with_chroma(s);
                 let j = encode_rgb8(w, h, &rgb, &opts).unwrap();
-                out.push((format!("{w}x{h} {s:?} {tag}"), j));
+                out.push((format!("{w}x{h} {s:?} {tag}"), w, h, j));
             }
         }
     }
@@ -344,11 +346,13 @@ fn compatible_mode_matches_libturbojpeg_live() {
         eprintln!("libjpeg_compat: libturbojpeg not found; live comparison skipped");
         return;
     }
-    let mut cases: Vec<(String, Vec<u8>)> = oracle()
+    let mut cases: Vec<_> = oracle()
         .into_iter()
         .map(|r| {
             (
                 r.name.clone(),
+                r.width,
+                r.height,
                 std::fs::read(format!("{DIR}/{}", r.name)).unwrap(),
             )
         })
@@ -357,10 +361,28 @@ fn compatible_mode_matches_libturbojpeg_live() {
     assert!(cases.len() > 100);
     let opts = DecodeOptions::libjpeg_compatible();
     let mut bad = Vec::new();
-    for (name, jpeg) in &cases {
-        let (w, h, ours) = djpeg_like(jpeg, &opts);
-        let grey = ours.len() == (w * h) as usize;
-        let theirs = turbo::decode(jpeg, grey).unwrap_or_else(|| panic!("{name}: tjDecompress2"));
+    for (name, w, h, jpeg) in &cases {
+        let img = decode_with(jpeg, &opts).unwrap();
+        assert_eq!((img.width, img.height), (*w, *h), "{name}");
+        let (bpp, ours) = match img.format {
+            MjpegPixelFormat::Gray8 | MjpegPixelFormat::Cmyk => {
+                let bpp = if img.format == MjpegPixelFormat::Gray8 {
+                    1
+                } else {
+                    4
+                };
+                let plane = &img.planes[0];
+                let mut packed = Vec::new();
+                for row in plane.data.chunks_exact(plane.stride).take(*h as usize) {
+                    packed.extend_from_slice(&row[..*w as usize * bpp]);
+                }
+                (bpp, packed)
+            }
+            _ => (3, img.to_rgb8_with(&opts.convert_options())),
+        };
+        let theirs =
+            turbo::decode(jpeg, *w, *h, bpp).unwrap_or_else(|| panic!("{name}: tjDecompress2"));
+        assert_eq!(theirs.len(), ours.len(), "{name}");
         if theirs != ours {
             let n = theirs.iter().zip(&ours).filter(|(a, b)| a != b).count();
             bad.push(format!("{name}: {n} bytes"));
@@ -383,9 +405,10 @@ mod turbo {
         "turbojpeg.dll",
     ];
     /// Pixel formats and flags of the TurboJPEG API (`TJPF_RGB`,
-    /// `TJPF_GRAY`, `TJFLAG_ACCURATEDCT`).
+    /// `TJPF_GRAY`, `TJPF_CMYK`, `TJFLAG_ACCURATEDCT`).
     const PF_RGB: c_int = 0;
     const PF_GRAY: c_int = 6;
+    const PF_CMYK: c_int = 11;
     const FLAG_ACCURATE_DCT: c_int = 4096;
 
     type Handle = *mut std::ffi::c_void;
@@ -408,18 +431,27 @@ mod turbo {
         lib().is_some()
     }
 
-    /// Decode with `tjDecompress2` to packed RGB (or grey).
-    pub fn decode(data: &[u8], grey: bool) -> Option<Vec<u8>> {
+    /// Use dimensions from the oracle or the generated input. Some versions
+    /// of the header API reject mixed sampling and 4x2 luma even though
+    /// the pixel decoder handles both correctly.
+    pub fn decode(data: &[u8], w: u32, h: u32, bpp: usize) -> Option<Vec<u8>> {
+        let format = match bpp {
+            1 => PF_GRAY,
+            3 => PF_RGB,
+            4 => PF_CMYK,
+            _ => return None,
+        };
+        let width = c_int::try_from(w).ok()?;
+        let height = c_int::try_from(h).ok()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let pitch = (w as usize).checked_mul(bpp)?;
+        let mut buf = vec![0u8; pitch.checked_mul(h as usize)?];
+        let pitch = c_int::try_from(pitch).ok()?;
+
         type InitFn = unsafe extern "C" fn() -> Handle;
         type DestroyFn = unsafe extern "C" fn(Handle) -> c_int;
-        type HeaderFn = unsafe extern "C" fn(
-            Handle,
-            *const c_uchar,
-            c_ulong,
-            *mut c_int,
-            *mut c_int,
-            *mut c_int,
-        ) -> c_int;
         type DecompressFn = unsafe extern "C" fn(
             Handle,
             *const c_uchar,
@@ -437,41 +469,29 @@ mod turbo {
         unsafe {
             let init: InitFn = l.get::<InitFn>(c"tjInitDecompress").ok()?.into_inner();
             let destroy: DestroyFn = l.get::<DestroyFn>(c"tjDestroy").ok()?.into_inner();
-            let header: HeaderFn = l.get::<HeaderFn>(c"tjDecompressHeader2").ok()?.into_inner();
             let decompress: DecompressFn =
                 l.get::<DecompressFn>(c"tjDecompress2").ok()?.into_inner();
             let h = init();
             if h.is_null() {
                 return None;
             }
-            let (mut w, mut ht, mut ss) = (0, 0, 0);
-            if header(
-                h,
-                data.as_ptr(),
-                data.len() as c_ulong,
-                &mut w,
-                &mut ht,
-                &mut ss,
-            ) != 0
-            {
-                destroy(h);
-                return None;
-            }
-            let bpp = if grey { 1 } else { 3 };
-            let pitch = w as usize * bpp;
-            let mut buf = vec![0u8; pitch * ht as usize];
             let rc = decompress(
                 h,
                 data.as_ptr(),
                 data.len() as c_ulong,
                 buf.as_mut_ptr(),
-                w,
-                pitch as c_int,
-                ht,
-                if grey { PF_GRAY } else { PF_RGB },
+                width,
+                pitch,
+                height,
+                format,
                 FLAG_ACCURATE_DCT,
             );
             destroy(h);
+            if format == PF_CMYK {
+                // All four-component fixtures carry Adobe APP14. TurboJPEG
+                // returns inverted samples and our CMYK uses 0 for no ink.
+                buf.iter_mut().for_each(|v| *v = !*v);
+            }
             (rc == 0).then_some(buf)
         }
     }
